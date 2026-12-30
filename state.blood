@@ -92,6 +92,9 @@ pub struct State {
     pub source_w: u32
     pub source_h: u32
     pub is_video: bool
+    pub stage_x: f32
+    pub stage_y: f32
+    pub video_native: bool
     pub stage_w: f32
     pub stage_h: f32
     /// Pixel box the previews are decoded to fit.
@@ -136,7 +139,7 @@ pub fn State.new() -> State {
     State {
         folder: "", names: [], selected: 0, thumbs: Map.new(), photos: Map.new(),
         main: ui.ImageId.none(), main_w: 0, main_h: 0, source_w: 0, source_h: 0, is_video: false,
-        stage_w: 1076.0, stage_h: 560.0, box_w: 2304, box_h: 1536, zoom: 1.0, pan_x: 0.5, pan_y: 0.5, smooth_zoom: true,
+        stage_x: 0.0, stage_y: 52.0, video_native: false, stage_w: 1076.0, stage_h: 560.0, box_w: 2304, box_h: 1536, zoom: 1.0, pan_x: 0.5, pan_y: 0.5, smooth_zoom: true,
         turns: 0, page: 0, pages: 0, shown_count: 0, details: "", info_open: false, immersive: false, pointer_active: false, pointer_low: false, autohide: false, strip: 15, help_open: false, slideshow: false,
         pos_ms: 0, dur_ms: 0, playing: false, muted: false, toast: "", toast_id: 0, wants: Wants {},
     }

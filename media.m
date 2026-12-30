@@ -1,11 +1,13 @@
 // Native media bridge: Core Image on Metal for photos, AVFoundation for video.
 // The exported functions are called from the UI thread; decoding runs on a queue.
+#import <AppKit/AppKit.h>
 #import <AVFoundation/AVFoundation.h>
 #import <CoreImage/CoreImage.h>
 #import <Metal/Metal.h>
 #import <CoreMedia/CoreMedia.h>
 #import <CoreVideo/CoreVideo.h>
 #import <ImageIO/ImageIO.h>
+#import <QuartzCore/QuartzCore.h>
 #include <unistd.h>
 #include "media.h"
 
@@ -281,7 +283,72 @@ void vp_release(uint64_t buffer) {
 static AVPlayer *g_player;
 static AVPlayerItemVideoOutput *g_output;
 
+// While nothing has to be drawn over a playing video, the system composites it
+// from a player layer and no frame goes through the toolkit.
+NSView *vp_content_view(void);
+
+@interface VpVideoView : NSView
+@end
+@implementation VpVideoView
+- (NSView *)hitTest:(NSPoint)point { return nil; }
+@end
+
+static VpVideoView *g_surface;
+static AVPlayerLayer *g_layer;
+static BOOL g_layered, g_handoff;
+static CFTimeInterval g_clear_since;
+static NSRect g_rect;
+
+static void vp_surface_hide(void) {
+    g_surface.hidden = YES;
+    g_handoff = NO;
+}
+
+// `on` says nothing overlaps the picture. The layer only takes over once that
+// and the rect (points from the top left) have held while bars slid away.
+// Returns 1 while the layer shows the video.
+uint32_t vp_video_surface(float x, float y, float w, float h, uint32_t on) {
+    @autoreleasepool {
+        NSView *content = vp_content_view();
+        if (!content || !g_player) return 0;
+        NSRect rect = NSMakeRect(x, content.isFlipped ? y : content.bounds.size.height - y - h, w, h);
+        BOOL moved = !NSEqualRects(rect, g_rect);
+        g_rect = rect;
+        if (!on || moved || w < 2 || h < 2) {
+            g_clear_since = 0;
+            // The layer stays up until the toolkit has the current frame.
+            if (g_layered) {
+                g_layered = NO;
+                g_handoff = YES;
+                if (moved) vp_surface_hide();
+            }
+            return 0;
+        }
+        if (g_layered) return 1;
+        if (g_clear_since == 0) g_clear_since = CACurrentMediaTime();
+        if (CACurrentMediaTime() - g_clear_since < 0.4) return 0;
+        if (!g_surface) {
+            g_surface = [[VpVideoView alloc] initWithFrame:rect];
+            g_layer = [AVPlayerLayer layer];
+            g_layer.videoGravity = AVLayerVideoGravityResizeAspect;
+            g_surface.layer = g_layer;
+            g_surface.wantsLayer = YES;
+        }
+        if (g_surface.superview != content) [content addSubview:g_surface];
+        g_surface.frame = rect;
+        g_layer.player = g_player;
+        g_surface.hidden = NO;
+        g_handoff = NO;
+        g_layered = YES;
+        return 1;
+    }
+}
+
 void vp_video_close(void) {
+    vp_surface_hide();
+    g_layer.player = nil;
+    g_layered = NO;
+    g_clear_since = 0;
     [g_player pause];
     g_player = nil;
     g_output = nil;
@@ -296,13 +363,18 @@ int32_t vp_video_open(const uint8_t *path, size_t path_len, uint32_t autoplay) {
         AVPlayerItem *item = [AVPlayerItem playerItemWithAsset:asset];
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
-        // Applies the track rotation (portrait phone video) and caps the frame size.
-        AVMutableVideoComposition *comp = [AVMutableVideoComposition videoCompositionWithPropertiesOfAsset:asset];
+        AVAssetTrack *track = [asset tracksWithMediaType:AVMediaTypeVideo].firstObject;
+        CGSize size = track.naturalSize;
+        // Only a turned track (portrait phone video) needs a composition; without
+        // one the decoder's own surfaces are shown, which costs far less.
+        if (track && !CGAffineTransformIsIdentity(track.preferredTransform)) {
+            AVMutableVideoComposition *comp = [AVMutableVideoComposition videoCompositionWithPropertiesOfAsset:asset];
+            size = comp.renderSize;
+            item.videoComposition = comp;
+        }
 #pragma clang diagnostic pop
-        CGSize size = comp.renderSize;
         if (size.width < 1 || size.height < 1) return -2;
         double scale = MIN(1.0, 2560.0 / MAX(size.width, size.height));
-        item.videoComposition = comp;
         g_output = [[AVPlayerItemVideoOutput alloc] initWithPixelBufferAttributes:@{
             (id)kCVPixelBufferPixelFormatTypeKey : @(kCVPixelFormatType_32BGRA),
             (id)kCVPixelBufferIOSurfacePropertiesKey : @{},
@@ -334,10 +406,12 @@ int32_t vp_video_frame(uint32_t *w, uint32_t *h, uint64_t *buffer) {
             [g_player seekToTime:kCMTimeZero];
             [g_player play];
         }
+        if (g_layered) return 0;
         CMTime now = item.currentTime;
-        if (![g_output hasNewPixelBufferForItemTime:now]) return 0;
+        if (!g_handoff && ![g_output hasNewPixelBufferForItemTime:now]) return 0;
         CVPixelBufferRef pb = [g_output copyPixelBufferForItemTime:now itemTimeForDisplay:NULL];
         if (!pb) return 0;
+        if (g_handoff) vp_surface_hide();
         *w = (uint32_t)CVPixelBufferGetWidth(pb);
         *h = (uint32_t)CVPixelBufferGetHeight(pb);
         *buffer = (uint64_t)(uintptr_t)pb;

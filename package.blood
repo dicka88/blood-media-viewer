@@ -9,7 +9,7 @@ Package {
         macos: Link {
             c_sources: ["media.m", "native.m"]
             c_flags: ["-fobjc-arc", "-Wall", "-Wextra"]
-            frameworks: ["AVFoundation", "CoreMedia", "CoreVideo", "CoreGraphics", "ImageIO", "CoreImage", "Metal", "Foundation", "AppKit", "PDFKit", "UniformTypeIdentifiers"]
+            frameworks: ["AVFoundation", "QuartzCore", "CoreMedia", "CoreVideo", "CoreGraphics", "ImageIO", "CoreImage", "Metal", "Foundation", "AppKit", "PDFKit", "UniformTypeIdentifiers"]
         }
     }
 }

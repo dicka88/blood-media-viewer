@@ -3,7 +3,7 @@ namespace viewer
 const STAGE_KEY: str = "stage"
 
 /// Laid-out size of the picture area in the main window.
-fn stage_size(mut r: ui.app.Runner<ui.app.Main, Msg>) -> Option<ui.Size> {
+fn stage_rect(mut r: ui.app.Runner<ui.app.Main, Msg>) -> Option<ui.Rect> {
     let .Some(ix) = r.find_slot(ui.app.MAIN) else { return .None }
     let id = ui.key("layers").child("root").child("middle").child("viewing").child(STAGE_KEY)
     let slot = r.take_slot(ix)
@@ -11,7 +11,7 @@ fn stage_size(mut r: ui.app.Runner<ui.app.Main, Msg>) -> Option<ui.Size> {
         let found = win.session.scene.rect_of(id)
         r.restore_slot(ix, move win)
         if found is .Some(rect) {
-            if rect.w >= 2.0 && rect.h >= 2.0 { return .Some(ui.Size { w: rect.w, h: rect.h }) }
+            if rect.w >= 2.0 && rect.h >= 2.0 { return .Some(rect) }
         }
     }
     .None

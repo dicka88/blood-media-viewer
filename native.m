@@ -34,6 +34,7 @@ enum {
 static NSMutableArray<VpEvent *> *g_events;
 static uint64_t g_host;
 static __weak NSWindow *g_window;
+NSView *vp_content_view(void) { return g_window.contentView; }
 static BOOL g_zoomed;
 static CGFloat g_top = 50, g_bottom = 90, g_right;
 static BOOL g_immersive, g_active, g_low;

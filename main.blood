@@ -8,6 +8,7 @@ extern service MediaSys {
     fn video_frame(mut w: u32, mut h: u32, mut buffer: u64) -> i32 = "vp_video_frame"
     fn video_toggle() = "vp_video_toggle"
     fn video_close() = "vp_video_close"
+    fn video_surface(x: f32, y: f32, w: f32, h: f32, on: u32) -> u32 = "vp_video_surface"
     fn video_info(mut pos_ms: u32, mut dur_ms: u32, mut playing: u32) = "vp_video_info"
     fn video_seek(permille: u32) = "vp_video_seek"
     fn video_mute(muted: u32) = "vp_video_mute"
@@ -303,7 +304,8 @@ fn run() -> u8 needs { std.sys.Host, ui.WindowHost, ui.MacUnsafeHost, ui.desktop
             |s: State, mut sh: ui.app.Shell<ui.app.Main, Msg>| {
                 sh.window_with(ui.app.MAIN, "Media Viewer", spec)
                 if busy { sh.frame() }
-                if s.is_video { sh.every("video", std.time.millis(8), .Tick) }
+                // Frames are only polled for while the toolkit draws them.
+                if s.is_video { sh.every("video", std.time.millis(if !s.playing { 100 } else if s.video_native { 200 } else { 8 }), .Tick) }
                 if !gpu.pending.is_empty() { sh.every("decode", std.time.millis(4), .Tick) }
                 if !gpu.retired.is_empty() { sh.every("retire", std.time.millis(120), .Tick) }
                 if s.slideshow { sh.every("slides", std.time.millis(SLIDE_MS), .SlideTick) }
@@ -419,6 +421,9 @@ fn run() -> u8 needs { std.sys.Host, ui.WindowHost, ui.MacUnsafeHost, ui.desktop
             request_wanted(state, mut gpu)
 
             if state.is_video {
+                let clear = state.playing && !zoomed(state) && !state.help_open && state.toast.is_empty()
+                    && !(state.immersive && state.pointer_active) && !(state.autohide && state.pointer_low)
+                state.video_native = MediaSys.video_surface(state.stage_x, state.stage_y, state.stage_w, state.stage_h, if clear { 1 } else { 0 }) != 0
                 let w: u32 = 0
                 let h: u32 = 0
                 let buffer: u64 = 0
@@ -481,8 +486,10 @@ fn run() -> u8 needs { std.sys.Host, ui.WindowHost, ui.MacUnsafeHost, ui.desktop
         if !alive { continue }
 
         // Refit the picture when the stage changes size.
-        if stage_size(mut r) is .Some(size) {
-            if size.w != state.stage_w || size.h != state.stage_h {
+        if stage_rect(mut r) is .Some(size) {
+            if size.w != state.stage_w || size.h != state.stage_h || size.x != state.stage_x || size.y != state.stage_y {
+                state.stage_x = size.x
+                state.stage_y = size.y
                 state.stage_w = size.w
                 state.stage_h = size.h
                 dirty = true

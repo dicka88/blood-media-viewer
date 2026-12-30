@@ -26,7 +26,7 @@ A small, fast photo, video and PDF viewer for macOS, written in [Blood](https://
 
 Requires an **Apple silicon** Mac with macOS 15 or later. It has been tested on macOS 27 only.
 
-1. Download `Media-Viewer-0.4.0-macos-arm64.zip` from [Releases](../../releases/latest).
+1. Download `Media-Viewer-0.4.1-macos-arm64.zip` from [Releases](../../releases/latest).
 2. Unzip it and move **Media Viewer** to `/Applications`.
 3. The app is signed ad hoc and **not notarized**, so macOS blocks the first launch. Open **System Settings → Privacy & Security** and click **Open Anyway**, or remove the quarantine flag:
 
@@ -82,7 +82,7 @@ Run the checks with `blood check`, `blood test` and `blood lint`.
 | `media.m` | Decoding with ImageIO, Core Image on Metal, PDFKit and AVFoundation |
 | `native.m` | Toolbar, menus, trackpad, file actions and window behaviour |
 
-Video frames and photos reach Metal through shared pixel buffers, without a CPU copy.
+Video frames and photos reach Metal through shared pixel buffers, without a CPU copy. While a video plays with nothing drawn over it, a system `AVPlayerLayer` shows it, so no frame is redrawn by the toolkit.
 
 ## Performance
 
@@ -92,6 +92,7 @@ Approximate figures from an M1 Pro, measured during development on builds before
 - Opening a file while the app is running: about 0.35 s
 - Clean release build: 25–28 s; after a one-line change: about 1.5 s
 - App size: about 2.3 MB
+- Video playback (0.4.1, app process): about 9% CPU and 80–135 MB, down from about 25% and 190–245 MB in 0.4.0, on 1080p and 4K test clips
 
 ## Limitations
 

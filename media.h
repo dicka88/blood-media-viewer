@@ -17,3 +17,4 @@ void vp_video_seek(uint32_t permille);
 void vp_video_mute(uint32_t muted);
 void vp_video_toggle(void);
 void vp_video_close(void);
+uint32_t vp_video_surface(float x, float y, float w, float h, uint32_t on);
