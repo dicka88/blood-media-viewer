@@ -1,0 +1,251 @@
+namespace viewer
+
+/// Longest edge of the preview, the zoomed-in picture and a thumbnail, in pixels.
+/// The most a preview may measure on either side, and the zoomed-in picture's longest edge.
+const PREVIEW_MAX: u32 = 2560
+const FULL_DIM: u32 = 6144
+const THUMB_DIM: u32 = 160
+const THUMB_CACHE: u64 = 44
+/// Photos this many steps either side of the selection stay decoded.
+const AHEAD: u64 = 1
+/// External texture slot 1 is the video; the pictures use the rest (the toolkit has 64).
+const VIDEO_SLOT: u32 = 1
+const LAST_SLOT: u32 = 64
+/// A replaced picture stays bound this long, so it can fade out.
+const RETIRE_NS: u64 = 400000000
+
+/// Request variants.
+const THUMB: u64 = 0
+const PREVIEW: u64 = 1
+const FULL: u64 = 2
+
+/// A decoded picture bound as a Metal texture. `slot` 0 marks a file that would not decode.
+@derive(Copy)
+pub struct Tex {
+    pub slot: u32
+    pub w: u32
+    pub h: u32
+    pub source_w: u32 = 0
+    pub source_h: u32 = 0
+    pub pages: u32 = 0
+}
+
+pub fn Tex.id(t: Tex) -> ui.ImageId {
+    if t.slot == 0 { ui.ImageId.none() } else { ui.ImageId.external(ui.ExternalSlot { raw: t.slot }) }
+}
+
+/// Which textures exist, which are being decoded, and which slots are free.
+pub struct Gpu {
+    pub free: Vec<u32>
+    pub pending: Set<u64>
+    /// Bumped on every folder change so late results for the old folder are dropped.
+    pub generation: u64
+    /// Slots waiting out their fade before they are reused.
+    pub retired: Vec<Retired>
+    /// The full-resolution copy of one picture, loaded once it is zoomed.
+    pub full: Option<Tex>
+    pub full_at: u64
+    pub full_page: u32
+    pub full_turns: u32
+}
+
+@derive(Copy)
+pub struct Retired { pub slot: u32, pub since: u64 }
+
+pub fn Gpu.new() -> Gpu {
+    let free: Vec<u32> = []
+    for slot in VIDEO_SLOT + 1..=LAST_SLOT { free.push(slot) }
+    Gpu { free, pending: Set.new(), generation: 0, retired: [], full: .None, full_at: 0, full_page: 0, full_turns: 0 }
+}
+
+/// Identifies one decode request: folder generation, PDF page, item, quarter turns and variant.
+pub fn request_key(generation: u64, at: u64, variant: u64, page: u32, turns: u32) -> u64 {
+    generation * 4503599627370496 + page.to_u64() * 4294967296 + at * 16 + turns.to_u64() * 4 + variant
+}
+
+/// Queues a texture's slot for reuse once its fade is over.
+fn drop_tex(t: Tex, mut gpu: Gpu) {
+    if t.slot == 0 { return }
+    gpu.retired.push(Retired { slot: t.slot, since: std.perf.now_ns() })
+}
+
+/// Frees the slots whose fade has finished.
+fn flush_retired(mut gpu: Gpu, mut sh: ui.Window) needs { ui.WindowHost } {
+    let now = std.perf.now_ns()
+    let keep: Vec<Retired> = []
+    for i in 0..gpu.retired.len() {
+        let r = gpu.retired[i]
+        // Under pressure (holding an arrow key) reuse at once.
+        if now - r.since < RETIRE_NS && gpu.free.len() > 8 {
+            keep.push(r)
+        } else {
+            sh.clear_external(ui.ExternalSlot { raw: r.slot })
+            gpu.free.push(r.slot)
+        }
+    }
+    gpu.retired = move keep
+}
+
+fn drop_full(mut gpu: Gpu) {
+    if gpu.full is .Some(t) { drop_tex(t, mut gpu) }
+    gpu.full = .None
+}
+
+/// Screen pixels a preview needs along one side of the stage, in steps so that
+/// small window changes do not decode everything again.
+pub fn box_side(points: f32) -> u32 {
+    // Two pixels per point on a Retina display.
+    let pixels = std.num.clamp(points * 2.0, 512.0, PREVIEW_MAX.to_f32()).to_u32()
+    std.num.min((pixels + 255) / 256 * 256, PREVIEW_MAX)
+}
+
+/// Releases the zoomed-in copy, putting the preview back on screen first.
+fn release_full(mut s: State, mut gpu: Gpu) {
+    if gpu.full.is_none() || s.zoom > 1.001 { return }
+    if s.photos.lookup(s.selected) is .Some(preview) {
+        if preview.slot != 0 { s.main = preview.id() }
+        drop_full(mut gpu)
+    }
+}
+
+/// Drops the decoded preview of one item, for example to show another PDF page.
+fn forget_photo(mut s: State, mut gpu: Gpu, at: u64) {
+    if s.photos.remove(at) is .Some(t) { drop_tex(t, mut gpu) }
+}
+
+/// Frees every texture that belongs to the current folder.
+fn release_folder(mut s: State, mut gpu: Gpu) {
+    for i in 0..s.names.len() {
+        if s.thumbs.remove(i) is .Some(t) { drop_tex(t, mut gpu) }
+        forget_photo(mut s, mut gpu, i)
+    }
+    drop_full(mut gpu)
+    gpu.generation += 1
+    gpu.pending = Set.new()
+    s.main = ui.ImageId.none()
+}
+
+/// Is `at` within `AHEAD` steps of the selection, counting round the ends?
+pub fn is_near(at: u64, selected: u64, count: u64) -> bool {
+    if count == 0 { return false }
+    let forward = (at + count - selected) % count
+    forward <= AHEAD || count - forward <= AHEAD
+}
+
+fn evict_photos(mut s: State, mut gpu: Gpu) {
+    let count = s.names.len()
+    let stale: Vec<u64> = []
+    for i in 0..s.photos.len() {
+        let at = s.photos.keys_view()[i]
+        // Never free the texture that is still on screen.
+        let on_screen = if s.photos.lookup(at) is .Some(t) { t.id() == s.main } else { false }
+        if !is_near(at, s.selected, count) && !on_screen { stale.push(at) }
+    }
+    for i in 0..stale.len() { forget_photo(mut s, mut gpu, stale[i]) }
+}
+
+fn evict_thumbs(mut s: State, mut gpu: Gpu) {
+    if s.thumbs.len() <= THUMB_CACHE { return }
+    let first = strip_start(s.selected, s.names.len(), s.strip)
+    let stale: Vec<u64> = []
+    for i in 0..s.thumbs.len() {
+        let at = s.thumbs.keys_view()[i]
+        if at < first || at >= first + s.strip { stale.push(at) }
+    }
+    for i in 0..stale.len() {
+        if s.thumbs.remove(stale[i]) is .Some(t) { drop_tex(t, mut gpu) }
+    }
+}
+
+fn request(s: State, mut gpu: Gpu, at: u64, variant: u64) needs { MediaSys } {
+    let page = if variant != THUMB && at == s.selected { s.page } else { 0 }
+    if variant == THUMB {
+        if s.thumbs.contains(at) { return }
+    } else if is_video(s.names[at]) || (variant == PREVIEW && s.photos.contains(at)) {
+        return
+    }
+    let turns = if variant != THUMB && at == s.selected { s.turns } else { 0 }
+    let key = request_key(gpu.generation, at, variant, page, turns)
+    if gpu.pending.contains(key) { return }
+    gpu.pending.insert(key)
+    let dim = if variant == THUMB { THUMB_DIM } else if variant == FULL { FULL_DIM } else { s.box_w * 65536 + s.box_h }
+    let path = std.path.join(s.folder, s.names[at])
+    MediaSys.photo_request(path, key, dim, if variant == THUMB { 1 } else { 0 }, page, turns)
+}
+
+fn has_full(s: State, gpu: Gpu) -> bool {
+    gpu.full.is_some() && gpu.full_at == s.selected && gpu.full_page == s.page && gpu.full_turns == s.turns
+}
+
+/// Asks for everything the screen shows now, then the neighbours.
+fn request_wanted(s: State, mut gpu: Gpu) needs { MediaSys } {
+    let count = s.names.len()
+    if count == 0 { return }
+    request(s, mut gpu, s.selected, PREVIEW)
+    // Zooming past the preview's detail loads the whole picture.
+    if s.zoom > 1.3 && (s.source_w > s.main_w || s.pages > 0) && !has_full(s, gpu) {
+        request(s, mut gpu, s.selected, FULL)
+    }
+    let first = strip_start(s.selected, count, s.strip)
+    for i in first..std.num.min(first + s.strip, count) { request(s, mut gpu, i, THUMB) }
+    for d in 1..=AHEAD {
+        request(s, mut gpu, (s.selected + d) % count, PREVIEW)
+        request(s, mut gpu, (s.selected + count - d % count) % count, PREVIEW)
+    }
+}
+
+/// Binds finished decodes as Metal textures. Returns true if anything arrived.
+fn collect(mut s: State, mut gpu: Gpu, mut sh: ui.Window) -> bool needs { ui.WindowHost, ui.MacUnsafeHost, MediaSys } {
+    let any = false
+    loop {
+        let key: u64 = 0
+        let tex = Tex { slot: 0, w: 0, h: 0 }
+        let buffer: u64 = 0
+        if MediaSys.photo_take(mut key, mut tex.w, mut tex.h, mut tex.source_w, mut tex.source_h, mut tex.pages, mut buffer) == 0 { break }
+        defer MediaSys.release(buffer)
+        if key / 4503599627370496 != gpu.generation { continue }
+        gpu.pending.remove(key)
+        let at = (key % 4294967296) / 16
+        let turns = ((key / 4) % 4).to_u32()
+        let variant = key % 4
+        let page = ((key % 4503599627370496) / 4294967296).to_u32()
+        // Late results for something no longer wanted are dropped.
+        if variant == PREVIEW && (!is_near(at, s.selected, s.names.len()) || (at == s.selected && (page != s.page || turns != s.turns))) { continue }
+        if variant == FULL && (at != s.selected || page != s.page || turns != s.turns) { continue }
+        if buffer != 0 && gpu.free.len() > 0 {
+            let slot = gpu.free[gpu.free.len() - 1]
+            // The slot retains the buffer, so releasing our reference is safe.
+            if sh.bind_external(ui.ExternalSlot { raw: slot }, ui.ExternalSource.PixelBuffer, buffer, true) {
+                gpu.free.truncate(gpu.free.len() - 1)
+                tex.slot = slot
+            }
+        }
+        if variant == THUMB {
+            s.thumbs.insert(at, tex)
+        } else if variant == PREVIEW {
+            s.photos.insert(at, tex)
+        } else {
+            drop_full(mut gpu)
+            gpu.full = .Some(tex)
+            gpu.full_at = at
+            gpu.full_page = page
+            gpu.full_turns = turns
+        }
+        any = true
+    }
+    any
+}
+
+test "neighbourhood wraps round the ends" {
+    assert is_near(0, 0, 10)
+    assert is_near(9, 0, 10) && is_near(1, 0, 10)
+    assert !is_near(2, 0, 10)
+    assert !is_near(0, 0, 0)
+}
+
+test "preview boxes follow the stage in steps" {
+    assert box_side(100.0) == 512
+    assert box_side(600.0) == 1280
+    assert box_side(650.0) == 1536
+    assert box_side(4000.0) == PREVIEW_MAX
+}

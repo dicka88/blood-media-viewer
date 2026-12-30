@@ -1,0 +1,487 @@
+namespace viewer
+
+/// Room one thumbnail takes, and the most the strip ever shows.
+const CELL: f32 = 76.0
+const STRIP_MAX: u64 = 40
+const SLIDE_MS: i64 = 3500
+const MIN_ZOOM: f32 = 1.0
+const MAX_ZOOM: f32 = 8.0
+
+@derive(Copy, Eq)
+pub enum Msg {
+    /// A command number shared with native.m.
+    Run { cmd: u32 }
+    Pick { at: u64 }
+    Seek { permille: u32 }
+    Clicked
+    SlideTick
+    Tick
+    ToastDone { id: u64 }
+}
+
+// Command numbers, shared with the enum in native.m.
+pub const CMD_OPEN: u32 = 1
+pub const CMD_PREV: u32 = 2
+pub const CMD_NEXT: u32 = 3
+pub const CMD_FIRST: u32 = 4
+pub const CMD_LAST: u32 = 5
+pub const CMD_ZOOM_IN: u32 = 6
+pub const CMD_ZOOM_OUT: u32 = 7
+pub const CMD_ACTUAL: u32 = 8
+pub const CMD_FIT: u32 = 9
+pub const CMD_ROTATE_LEFT: u32 = 10
+pub const CMD_ROTATE_RIGHT: u32 = 11
+pub const CMD_INFO: u32 = 12
+pub const CMD_SLIDESHOW: u32 = 13
+pub const CMD_COPY: u32 = 14
+pub const CMD_REVEAL: u32 = 15
+pub const CMD_TRASH: u32 = 16
+pub const CMD_UNDO: u32 = 17
+pub const CMD_PLAY: u32 = 18
+pub const CMD_MUTE: u32 = 19
+pub const CMD_HELP: u32 = 20
+pub const CMD_ESCAPE: u32 = 21
+pub const CMD_UP: u32 = 22
+pub const CMD_DOWN: u32 = 23
+pub const CMD_SPACE: u32 = 24
+pub const CMD_SEEK_BACK: u32 = 25
+pub const CMD_SEEK_FORWARD: u32 = 26
+pub const CMD_PRINT: u32 = 27
+pub const CMD_EXPORT: u32 = 28
+pub const CMD_EDIT: u32 = 29
+pub const CMD_WALLPAPER: u32 = 30
+pub const CMD_HIDDEN: u32 = 31
+pub const CMD_IMMERSE: u32 = 32
+pub const CMD_THUMBS: u32 = 33
+pub const CMD_PLAY_FULL: u32 = 34
+pub const EV_PINCH: u32 = 40
+pub const EV_SMART_ZOOM: u32 = 41
+pub const EV_PAN: u32 = 42
+pub const EV_WHEEL_ZOOM: u32 = 43
+pub const EV_OPEN_PATH: u32 = 44
+pub const EV_RESIZE: u32 = 45
+pub const EV_CHROME: u32 = 46
+pub const EV_FULLSCREEN: u32 = 47
+
+/// What `update` cannot do itself: dialogs, the file system, the player.
+@derive(Copy)
+pub struct Wants {
+    pub open: bool = false
+    pub play: bool = false
+    pub mute: bool = false
+    pub reveal: bool = false
+    /// A command native.m carries out on the file on screen; 0 is none.
+    pub native: u32 = 0
+    pub trash: bool = false
+    pub undo: bool = false
+    pub seek: Option<u32> = .None
+    pub fullscreen: Option<bool> = .None
+    pub save_prefs: bool = false
+}
+
+pub struct State {
+    pub folder: str
+    pub names: Vec<str>
+    pub selected: u64
+    pub thumbs: Map<u64, Tex>
+    pub photos: Map<u64, Tex>
+    pub main: ui.ImageId
+    pub main_w: u32
+    pub main_h: u32
+    /// Pixel size of the file itself, for "Actual Size" and the info panel.
+    pub source_w: u32
+    pub source_h: u32
+    pub is_video: bool
+    pub stage_w: f32
+    pub stage_h: f32
+    /// Pixel box the previews are decoded to fit.
+    pub box_w: u32
+    pub box_h: u32
+    /// 1.0 fits the stage.
+    pub zoom: f32
+    /// Zoom origin as a fraction of the picture; moving it pans.
+    pub pan_x: f32
+    pub pan_y: f32
+    /// Spring the next zoom change (keys), or follow the fingers (pinch).
+    pub smooth_zoom: bool
+    /// Clockwise quarter turns, view only; the file is not changed.
+    pub turns: u32
+    pub page: u32
+    pub pages: u32
+    /// Pictures put on screen so far; the first appears without a fade.
+    pub shown_count: u64
+    /// "LABEL\tvalue" lines about the file, for the info panel.
+    pub details: str
+    pub info_open: bool
+    /// Only the picture, full screen; the bars come back while the pointer moves.
+    pub immersive: bool
+    pub pointer_active: bool
+    pub pointer_low: bool
+    /// The thumbnails show only while the pointer is near the bottom.
+    pub autohide: bool
+    /// How many thumbnails fit across the window.
+    pub strip: u64
+    pub help_open: bool
+    pub slideshow: bool
+    pub pos_ms: u32
+    pub dur_ms: u32
+    pub playing: bool
+    pub muted: bool
+    pub toast: str
+    pub toast_id: u64
+    pub wants: Wants
+}
+
+pub fn State.new() -> State {
+    State {
+        folder: "", names: [], selected: 0, thumbs: Map.new(), photos: Map.new(),
+        main: ui.ImageId.none(), main_w: 0, main_h: 0, source_w: 0, source_h: 0, is_video: false,
+        stage_w: 1076.0, stage_h: 560.0, box_w: 2304, box_h: 1536, zoom: 1.0, pan_x: 0.5, pan_y: 0.5, smooth_zoom: true,
+        turns: 0, page: 0, pages: 0, shown_count: 0, details: "", info_open: false, immersive: false, pointer_active: false, pointer_low: false, autohide: false, strip: 15, help_open: false, slideshow: false,
+        pos_ms: 0, dur_ms: 0, playing: false, muted: false, toast: "", toast_id: 0, wants: Wants {},
+    }
+}
+
+pub fn is_media(name: str) -> bool {
+    let low = std.text.ascii_lower_str(name)
+    if low.starts_with(".") { return false }
+    low.ends_with(".jpg") || low.ends_with(".jpeg") || low.ends_with(".png") || low.ends_with(".heic")
+        || low.ends_with(".gif") || low.ends_with(".webp") || low.ends_with(".tif") || low.ends_with(".tiff")
+        || low.ends_with(".bmp") || low.ends_with(".pdf") || is_raw(low) || is_video(name)
+}
+
+/// Camera raw files, decoded by the system like any other picture.
+fn is_raw(low: str) -> bool {
+    low.ends_with(".dng") || low.ends_with(".cr2") || low.ends_with(".cr3") || low.ends_with(".nef")
+        || low.ends_with(".arw") || low.ends_with(".raf") || low.ends_with(".orf") || low.ends_with(".rw2")
+}
+
+pub fn is_video(name: str) -> bool {
+    let low = std.text.ascii_lower_str(name)
+    low.ends_with(".mp4") || low.ends_with(".mov") || low.ends_with(".m4v")
+}
+
+/// Thumbnails that fit across `width` points.
+pub fn strip_count(width: f32) -> u64 {
+    std.num.clamp((width / CELL).to_u64(), 1, STRIP_MAX)
+}
+
+/// First index of the `visible` thumbnails that keep `selected` near the middle.
+pub fn strip_start(selected: u64, count: u64, visible: u64) -> u64 {
+    if count <= visible || selected < visible / 2 { return 0 }
+    let first = selected - visible / 2
+    if first + visible > count { count - visible } else { first }
+}
+
+/// The line under the file name in the title bar.
+pub fn window_subtitle(s: State) -> str {
+    if s.selected >= s.names.len() { return "" }
+    let text = "${s.selected + 1} of ${s.names.len()}"
+    if s.pages > 1 { text = "$text · Page ${s.page + 1} of ${s.pages}" }
+    if zoomed(s) { text = "$text · ${(s.zoom * 100.0).to_u32()}%" }
+    text
+}
+
+pub fn bars_shown(s: State) -> bool { !s.immersive || s.pointer_active }
+
+pub fn thumbs_shown(s: State) -> bool {
+    if s.names.len() == 0 { return false }
+    if s.immersive { return s.pointer_active }
+    !s.autohide || s.pointer_low
+}
+
+fn immerse(mut s: State) {
+    if s.names.len() == 0 { return }
+    s.immersive = true
+    s.pointer_active = false
+    s.wants.fullscreen = .Some(true)
+}
+
+fn leave_immersive(mut s: State) {
+    s.immersive = false
+    s.slideshow = false
+    s.wants.fullscreen = .Some(false)
+}
+
+/// Largest size with the picture's aspect ratio that fits the stage.
+pub fn fit(w: u32, h: u32, stage_w: f32, stage_h: f32) -> ui.Size {
+    if w == 0 || h == 0 { return ui.Size { w: 0.0, h: 0.0 } }
+    let pw = w.to_f32()
+    let ph = h.to_f32()
+    let sx = stage_w / pw
+    let sy = stage_h / ph
+    let s = if sx < sy { sx } else { sy }
+    ui.Size { w: pw * s, h: ph * s }
+}
+
+/// `m:ss` for a position in milliseconds.
+pub fn clock(ms: u32) -> str {
+    let total = ms / 1000
+    let secs = total % 60
+    let pad = if secs < 10 { "0" } else { "" }
+    "${total / 60}:$pad$secs"
+}
+
+pub fn zoomed(s: State) -> bool { s.zoom > 1.001 }
+
+fn set_zoom(mut s: State, to: f32, smooth: bool) {
+    s.zoom = std.num.clamp(to, MIN_ZOOM, MAX_ZOOM)
+    s.smooth_zoom = smooth
+    if !zoomed(s) {
+        s.pan_x = 0.5
+        s.pan_y = 0.5
+    }
+}
+
+/// Moves the zoomed picture by screen points.
+pub fn pan_by(mut s: State, dx: f32, dy: f32) {
+    if !zoomed(s) { return }
+    let size = fit(s.main_w, s.main_h, s.stage_w, s.stage_h)
+    if size.w <= 0.0 || size.h <= 0.0 { return }
+    let reach = s.zoom - 1.0
+    s.pan_x = std.num.clamp(s.pan_x - dx / (reach * size.w), 0.0, 1.0)
+    s.pan_y = std.num.clamp(s.pan_y - dy / (reach * size.h), 0.0, 1.0)
+    s.smooth_zoom = false
+}
+
+pub fn reset_view(mut s: State) {
+    set_zoom(mut s, 1.0, false)
+    s.turns = 0
+    s.page = 0
+}
+
+fn select(mut s: State, at: u64) {
+    if at == s.selected { return }
+    s.selected = at
+    reset_view(mut s)
+}
+
+fn step(mut s: State, forward: bool) {
+    let count = s.names.len()
+    if count > 0 { select(mut s, (s.selected + if forward { 1 } else { count - 1 }) % count) }
+}
+
+/// Up and down turn the pages of a PDF, else step through the folder.
+fn turn(mut s: State, forward: bool) {
+    if s.pages > 1 {
+        if forward && s.page + 1 < s.pages {
+            s.page += 1
+        } else if !forward && s.page > 0 {
+            s.page -= 1
+        }
+    } else {
+        step(mut s, forward)
+    }
+}
+
+/// Scale that shows one file pixel per screen pixel on a 2x display.
+fn actual_zoom(s: State) -> f32 {
+    let size = fit(s.main_w, s.main_h, s.stage_w, s.stage_h)
+    if size.w <= 0.0 { return 1.0 }
+    s.source_w.to_f32() / (size.w * 2.0)
+}
+
+fn seek_by(mut s: State, ms: i64) {
+    if s.dur_ms == 0 { return }
+    let at = std.num.clamp(s.pos_ms.to_i64() + ms, 0, s.dur_ms.to_i64())
+    s.wants.seek = .Some((at * 1000 / s.dur_ms.to_i64()).to_u32())
+}
+
+pub fn command(mut s: State, cmd: u32) {
+    if s.help_open && (cmd == CMD_ESCAPE || cmd == CMD_HELP) {
+        s.help_open = false
+        return
+    }
+    match cmd {
+        CMD_OPEN => s.wants.open = true
+        CMD_PREV => step(mut s, false)
+        CMD_NEXT => step(mut s, true)
+        CMD_UP => turn(mut s, false)
+        CMD_DOWN => turn(mut s, true)
+        CMD_FIRST => select(mut s, 0)
+        CMD_LAST => if s.names.len() > 0 { select(mut s, s.names.len() - 1) }
+        CMD_ZOOM_IN => set_zoom(mut s, s.zoom * 1.4, true)
+        CMD_ZOOM_OUT => set_zoom(mut s, s.zoom / 1.4, true)
+        CMD_ACTUAL => set_zoom(mut s, actual_zoom(s), true)
+        CMD_FIT => set_zoom(mut s, 1.0, true)
+        CMD_ROTATE_LEFT => if !s.is_video { s.turns = (s.turns + 3) % 4 }
+        CMD_ROTATE_RIGHT => if !s.is_video { s.turns = (s.turns + 1) % 4 }
+        CMD_INFO => s.info_open = !s.info_open
+        CMD_SLIDESHOW => if s.slideshow {
+            leave_immersive(mut s)
+        } else {
+            s.slideshow = true
+            if s.is_video { s.wants.play = !s.playing }
+            immerse(mut s)
+        }
+        CMD_IMMERSE => if s.immersive { leave_immersive(mut s) } else { immerse(mut s) }
+        CMD_THUMBS => {
+            s.autohide = !s.autohide
+            s.wants.save_prefs = true
+        }
+        CMD_PLAY_FULL => if s.is_video {
+            if !s.playing { s.wants.play = true }
+            immerse(mut s)
+        }
+        CMD_COPY | CMD_PRINT | CMD_EXPORT | CMD_EDIT | CMD_WALLPAPER => s.wants.native = cmd
+        CMD_REVEAL => s.wants.reveal = true
+        CMD_TRASH => s.wants.trash = true
+        CMD_UNDO => s.wants.undo = true
+        CMD_PLAY => if s.is_video { s.wants.play = true }
+        CMD_SPACE => if s.is_video { s.wants.play = true } else { step(mut s, true) }
+        CMD_MUTE => s.wants.mute = true
+        CMD_HELP => s.help_open = !s.help_open
+        CMD_ESCAPE => {
+            set_zoom(mut s, 1.0, true)
+            s.slideshow = false
+            if s.immersive { leave_immersive(mut s) }
+        }
+        // The window was closed: nothing should keep playing out of sight.
+        CMD_HIDDEN => {
+            s.slideshow = false
+            if s.is_video && s.playing { s.wants.play = true }
+        }
+        CMD_SEEK_BACK => seek_by(mut s, -5000)
+        CMD_SEEK_FORWARD => seek_by(mut s, 5000)
+        _ => {}
+    }
+}
+
+/// Trackpad and mouse gestures reported by native.m.
+pub fn gesture(mut s: State, kind: u32, x: f32, y: f32) {
+    match kind {
+        EV_PINCH => set_zoom(mut s, s.zoom * (1.0 + x), false)
+        EV_WHEEL_ZOOM => set_zoom(mut s, s.zoom * (1.0 + std.num.clamp(y, -0.5, 0.5)), false)
+        EV_SMART_ZOOM => set_zoom(mut s, if zoomed(s) { 1.0 } else { 2.5 }, true)
+        EV_PAN => pan_by(mut s, x, y)
+        // Follow the window edge without easing.
+        EV_RESIZE => s.smooth_zoom = false
+        EV_CHROME => {
+            s.pointer_active = x > 0.5
+            s.pointer_low = y > 0.5
+        }
+        // Full screen left by the system's own controls also shows the bars again.
+        EV_FULLSCREEN => if x < 0.5 && s.immersive {
+            s.immersive = false
+            s.slideshow = false
+        }
+        _ => command(mut s, kind)
+    }
+}
+
+fn update(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match msg {
+        .Run { cmd } => command(mut s, cmd)
+        .Pick { at } => if at < s.names.len() { select(mut s, at) }
+        .Seek { permille } => s.wants.seek = .Some(permille)
+        // A double click also goes full screen (native.m); its two clicks cancel out here.
+        .Clicked => if s.is_video { s.wants.play = true }
+        // A video is left to play until it is about to loop.
+        .SlideTick => if s.slideshow && (!s.is_video || s.pos_ms.to_i64() + SLIDE_MS >= s.dur_ms.to_i64()) { step(mut s, true) }
+        .Tick => {}
+        .ToastDone { id } => if id == s.toast_id { s.toast = "" }
+    }
+    move cmds
+}
+
+fn say(mut s: State, text: str) {
+    s.toast = text.clone()
+    s.toast_id += 1
+}
+
+test "media files are recognised by extension" {
+    assert is_media("a.JPG")
+    assert is_media("clip.mov")
+    assert is_media("scan.PDF")
+    assert is_media("IMG_1.CR3")
+    assert !is_media("notes.txt")
+    assert !is_media("._a.jpg")
+    assert is_video("clip.MP4")
+}
+
+test "filmstrip fills the width and keeps the selection in range" {
+    assert strip_count(1180.0) == 15
+    assert strip_count(10.0) == 1
+    assert strip_start(0, 100, 9) == 0
+    assert strip_start(50, 100, 9) == 46
+    assert strip_start(99, 100, 9) == 91
+    assert strip_start(2, 3, 9) == 0
+}
+
+test "full screen picture hides the bars until the pointer moves" {
+    let s = State.new()
+    s.names = ["a.jpg"]
+    command(mut s, CMD_IMMERSE)
+    assert s.immersive && !bars_shown(s) && !thumbs_shown(s)
+    gesture(mut s, EV_CHROME, 1.0, 0.0)
+    assert bars_shown(s) && thumbs_shown(s)
+    command(mut s, CMD_ESCAPE)
+    assert !s.immersive && bars_shown(s)
+}
+
+test "auto-hidden thumbnails wait for the pointer at the bottom" {
+    let s = State.new()
+    s.names = ["a.jpg"]
+    command(mut s, CMD_THUMBS)
+    assert !thumbs_shown(s)
+    gesture(mut s, EV_CHROME, 1.0, 1.0)
+    assert thumbs_shown(s)
+}
+
+test "subtitle counts the files and shows the zoom" {
+    let s = State.new()
+    assert window_subtitle(s) == ""
+    s.names = ["a.jpg", "b.jpg"]
+    assert window_subtitle(s) == "1 of 2"
+    set_zoom(mut s, 2.0, false)
+    assert window_subtitle(s) == "1 of 2 · 200%"
+}
+
+test "fit keeps aspect ratio" {
+    let s = fit(200, 100, 100.0, 100.0)
+    assert s.w == 100.0 && s.h == 50.0
+    assert clock(65000) == "1:05"
+}
+
+test "zoom is bounded and pan stays on the picture" {
+    let s = State.new()
+    s.main_w = 1000
+    s.main_h = 500
+    command(mut s, CMD_ZOOM_OUT)
+    assert s.zoom == 1.0
+    gesture(mut s, EV_PINCH, 100.0, 0.0)
+    assert s.zoom == 8.0
+    gesture(mut s, EV_PAN, 100000.0, -100000.0)
+    assert s.pan_x == 0.0 && s.pan_y == 1.0
+    command(mut s, CMD_FIT)
+    assert s.pan_x == 0.5 && s.pan_y == 0.5
+}
+
+test "moving on resets zoom, rotation and page" {
+    let s = State.new()
+    s.names = ["a.jpg", "b.jpg", "c.jpg"]
+    command(mut s, CMD_ZOOM_IN)
+    command(mut s, CMD_ROTATE_RIGHT)
+    command(mut s, CMD_PREV)
+    assert s.selected == 2 && s.zoom == 1.0 && s.turns == 0
+    command(mut s, CMD_NEXT)
+    assert s.selected == 0
+}
+
+test "arrows turn pdf pages before files" {
+    let s = State.new()
+    s.names = ["a.pdf", "b.jpg"]
+    s.pages = 3
+    command(mut s, CMD_DOWN)
+    command(mut s, CMD_DOWN)
+    command(mut s, CMD_DOWN)
+    assert s.selected == 0 && s.page == 2
+}
+
+test "rotation counts whole quarter turns" {
+    let s = State.new()
+    command(mut s, CMD_ROTATE_LEFT)
+    assert s.turns == 3
+    command(mut s, CMD_ROTATE_RIGHT)
+    assert s.turns == 0
+}

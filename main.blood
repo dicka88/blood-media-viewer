@@ -1,0 +1,519 @@
+namespace viewer
+
+extern service MediaSys {
+    fn photo_request(path: [u8], key: u64, max_dim: u32, square: u32, page: u32, turns: u32) = "vp_photo_request"
+    fn photo_take(mut key: u64, mut w: u32, mut h: u32, mut source_w: u32, mut source_h: u32, mut pages: u32, mut buffer: u64) -> i32 = "vp_photo_take"
+    fn release(buffer: u64) = "vp_release"
+    fn video_open(path: [u8], autoplay: u32) -> i32 = "vp_video_open"
+    fn video_frame(mut w: u32, mut h: u32, mut buffer: u64) -> i32 = "vp_video_frame"
+    fn video_toggle() = "vp_video_toggle"
+    fn video_close() = "vp_video_close"
+    fn video_info(mut pos_ms: u32, mut dur_ms: u32, mut playing: u32) = "vp_video_info"
+    fn video_seek(permille: u32) = "vp_video_seek"
+    fn video_mute(muted: u32) = "vp_video_mute"
+}
+
+extern service AppSys {
+    fn start(host: u64) = "vp_app_start"
+    fn event(mut kind: u32, mut x: f32, mut y: f32, mut path: [u8], mut len: u64) -> i32 = "vp_app_event"
+    fn state(zoomed: u32, title: [u8], subtitle: [u8], top: u32, bottom: u32, right: u32, flags: u32) = "vp_app_state"
+    fn fullscreen(on: u32) = "vp_fullscreen"
+    fn window_width() -> u32 = "vp_window_width"
+    fn resizing() -> u32 = "vp_resizing"
+    fn action(cmd: u32, path: [u8], turns: u32) -> i32 = "vp_action"
+    fn details(path: [u8], mut out: [u8], mut len: u64) = "vp_details"
+    fn trash(path: [u8]) -> i32 = "vp_trash"
+    fn untrash(mut path: [u8], mut len: u64) -> i32 = "vp_untrash"
+}
+
+fn details_of(path: str, mut buf: Vec<u8>) -> str needs { AppSys } {
+    let len: u64 = 0
+    let dst: [u8] = buf.items.slice_mut(0, buf.len())
+    AppSys.details(path, mut dst, mut len)
+    let text = try { std.bytes.to_str(buf.items.slice_mut(0, len))? }
+    if text is .Ok(t) { t.clone() } else { "" }
+}
+
+/// Sorted media file names directly inside `folder`.
+fn scan(folder: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries = std.sys.Fs.list(folder)?
+    let names: Vec<str> = []
+    for i in 0..entries.len() {
+        if is_media(entries[i].name) { names.push(entries[i].name.clone()) }
+    }
+    names.sort()
+    names
+}
+
+fn ms_since(start: u64) -> u64 {
+    (std.perf.now_ns() - start) / 1000000
+}
+
+/// Benchmark output, one `name=value` line on stderr.
+fn report(name: str, value: u64) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("$name=$value")
+}
+
+fn settings_dir(app: str) -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? "."
+    "$home/Library/Application Support/$app"
+}
+
+fn read_saved(path: str) -> str needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        if std.sys.Fs.exists(path)? { std.sys.Fs.read_text(path)? } else { "" }
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("cannot read the last folder")
+            ""
+        }
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("the last folder file is not valid text")
+            ""
+        }
+    }
+}
+
+fn load_last_folder() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let saved = read_saved("${settings_dir("MediaViewer")}/last-folder")
+    // The app used to be called Blood Photo Viewer.
+    if saved.is_empty() { read_saved("${settings_dir("BloodPhotoViewer")}/last-folder") } else { saved }
+}
+
+fn save_setting(name: str, value: str) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let dir = settings_dir("MediaViewer")
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text("$dir/$name", value)?
+    } catch {
+        e => std.sys.Stdio.eprintln("cannot save the $name setting: $e")
+    }
+}
+
+/// Shows `folder`, selecting the file called `name` if it is there.
+fn open_folder(mut s: State, folder: str, name: str) needs { std.sys.Fs } {
+    let names = try { scan(folder)? } catch { std.sys.IoError { .. } => [] }
+    s.folder = folder.clone()
+    s.selected = 0
+    for i in 0..names.len() {
+        if names[i] == name { s.selected = i }
+    }
+    s.names = move names
+    reset_view(mut s)
+    s.main = ui.ImageId.none()
+    s.is_video = false
+}
+
+/// Opens a folder, or a file together with the folder around it.
+fn open_path(mut s: State, mut gpu: Gpu, path: str) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let is_folder = try { std.sys.Fs.list(path)? }
+    let folder = path.clone()
+    let name = ""
+    if is_folder.is_err() {
+        // A path without a parent is at the root.
+        let parent = try { std.path.parent(path)? } catch { std.NotFound => "/" }
+        name = path[parent.len() + 1..path.len()].clone()
+        folder = parent.clone()
+        if !is_media(name) {
+            say(mut s, "This kind of file is not supported")
+            return
+        }
+    }
+    release_folder(mut s, mut gpu)
+    open_folder(mut s, folder, name)
+    save_setting("last-folder", folder)
+}
+
+/// Runs the requests `update` could not do itself.
+fn perform(mut s: State, mut gpu: Gpu) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, ui.desktop.Host, MediaSys, AppSys } {
+    if s.wants.open {
+        s.wants.open = false
+        let picked = try {
+            ui.desktop.open_files(ui.desktop.OpenFileOptions {
+                title: .Some("Open a photo, video, PDF or folder"),
+                can_choose_files: true,
+                can_choose_directories: true,
+            })?
+        } catch {
+            e => {
+                say(mut s, "Cannot open: $e")
+                .None
+            }
+        }
+        if picked is .Some(paths) {
+            if paths.len() > 0 { open_path(mut s, mut gpu, paths[0]) }
+        }
+    }
+    let has_item = s.selected < s.names.len()
+    let path = if has_item { std.path.join(s.folder, s.names[s.selected]) } else { "" }
+    if s.wants.reveal {
+        s.wants.reveal = false
+        if has_item {
+            try { ui.desktop.reveal_file(path)? } catch {
+                e => say(mut s, "Cannot reveal: $e")
+            }
+        }
+    }
+    if s.wants.fullscreen is .Some(on) {
+        s.wants.fullscreen = .None
+        AppSys.fullscreen(if on { 1 } else { 0 })
+    }
+    if s.wants.save_prefs {
+        s.wants.save_prefs = false
+        save_setting("thumbnails", if s.autohide { "autohide" } else { "shown" })
+    }
+    if s.wants.native != 0 {
+        let cmd = s.wants.native
+        s.wants.native = 0
+        if has_item {
+            if AppSys.action(cmd, path, s.turns) != 0 {
+                say(mut s, "Not available for this file")
+            } else if cmd == CMD_COPY {
+                say(mut s, "Copied")
+            } else if cmd == CMD_WALLPAPER {
+                say(mut s, "Desktop picture changed")
+            }
+        }
+    }
+    if s.wants.trash {
+        s.wants.trash = false
+        if has_item {
+            MediaSys.video_close()
+            if AppSys.trash(path) == 0 {
+                let at = s.selected
+                let folder = s.folder.clone()
+                release_folder(mut s, mut gpu)
+                open_folder(mut s, folder, "")
+                if s.names.len() > 0 { s.selected = std.num.min(at, s.names.len() - 1) }
+                say(mut s, "Moved to Trash  -  Cmd+Z to undo")
+            } else {
+                say(mut s, "Cannot move to Trash")
+            }
+        }
+    }
+    if s.wants.undo {
+        s.wants.undo = false
+        let buf: Vec<u8> = Vec.filled(4096, 0)
+        let len: u64 = 0
+        let dst: [u8] = buf.items.slice_mut(0, buf.len())
+        if AppSys.untrash(mut dst, mut len) == 1 && len > 0 {
+            let restored = try { std.bytes.to_str(buf.items.slice_mut(0, len))? }
+            if restored is .Ok(p) {
+                open_path(mut s, mut gpu, p)
+                say(mut s, "Restored")
+            }
+        }
+    }
+    if s.wants.play {
+        s.wants.play = false
+        MediaSys.video_toggle()
+    }
+    if s.wants.mute {
+        s.wants.mute = false
+        s.muted = !s.muted
+        MediaSys.video_mute(if s.muted { 1 } else { 0 })
+    }
+    if s.wants.seek is .Some(at) {
+        s.wants.seek = .None
+        MediaSys.video_seek(at)
+    }
+}
+
+/// Handles everything native.m queued: keys, menus, gestures and opened files.
+fn drain_input(mut s: State, mut gpu: Gpu, mut buf: Vec<u8>) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, ui.desktop.Host, MediaSys, AppSys } {
+    let any = false
+    loop {
+        let kind: u32 = 0
+        let x: f32 = 0.0
+        let y: f32 = 0.0
+        let len: u64 = 0
+        let dst: [u8] = buf.items.slice_mut(0, buf.len())
+        if AppSys.event(mut kind, mut x, mut y, mut dst, mut len) == 0 { break }
+        if kind == EV_OPEN_PATH {
+            let opened = try { std.bytes.to_str(buf.items.slice_mut(0, len))? }
+            if opened is .Ok(p) { open_path(mut s, mut gpu, p) }
+        } else {
+            gesture(mut s, kind, x, y)
+        }
+        // Run each request before the next event changes the selection.
+        perform(mut s, mut gpu)
+        any = true
+    }
+    any
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.Unsafe, ui.WindowHost, ui.MacUnsafeHost, ui.desktop.DesktopSys, ui.desktop.Host.Live, MediaSys, AppSys } { run() }
+}
+
+fn run() -> u8 needs { std.sys.Host, ui.WindowHost, ui.MacUnsafeHost, ui.desktop.Host, MediaSys, AppSys } {
+    let started = std.perf.now_ns()
+    let args = std.os.args()
+    let bench = std.sys.Env.var("VIEWER_BENCH") is .Some(_)
+    let state = State.new()
+    let gpu = Gpu.new()
+    state.autohide = read_saved("${settings_dir("MediaViewer")}/thumbnails") == "autohide"
+    // "--background" is how the login item starts the app; it is not a folder.
+    if args.len() > 0 && !args[0].starts_with("--") {
+        open_folder(mut state, args[0], "")
+    } else {
+        let last = load_last_folder()
+        if !last.is_empty() { open_folder(mut state, last, "") }
+    }
+
+    let spec = ui.app.WindowSpec {
+        kind: .Standard {
+            initial_size: ui.Size { w: 1180.0, h: 800.0 },
+            min: .Some(ui.Size { w: 760.0, h: 520.0 }),
+            toolbar: .Unified {},
+        },
+        capacity: 768,
+    }
+    let r = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer r.close()
+
+    let path_buf: Vec<u8> = Vec.filled(4096, 0)
+    let video_slot = ui.ExternalSlot { raw: VIDEO_SLOT }
+    // What the stage was last loaded for; `std.u64.MAX` forces a reload.
+    let shown: u64 = std.u64.MAX
+    let shown_page: u32 = 0
+    let shown_turns: u32 = 0
+    let shown_generation: u64 = 0
+    let title: str = ""
+    let zoom_flag = false
+    let bottom: u32 = 0
+    let right: u32 = 0
+    let top: u32 = 50
+    let flags: u32 = 0
+    let subtitle = ""
+    let toast_seen: u64 = 0
+    let busy = true
+    let opened = false
+    let waiting = false
+    let selected_at: u64 = 0
+    let frames: u64 = 0
+    let shown_at: u64 = 0
+    let browsed: u64 = 1
+    let load_ms: Vec<u64> = []
+    let thumbs_done = false
+
+    loop {
+        let more = r.next(
+            mut state,
+            |s: State, mut sh: ui.app.Shell<ui.app.Main, Msg>| {
+                sh.window_with(ui.app.MAIN, "Media Viewer", spec)
+                if busy { sh.frame() }
+                if s.is_video { sh.every("video", std.time.millis(8), .Tick) }
+                if !gpu.pending.is_empty() { sh.every("decode", std.time.millis(4), .Tick) }
+                if !gpu.retired.is_empty() { sh.every("retire", std.time.millis(120), .Tick) }
+                if s.slideshow { sh.every("slides", std.time.millis(SLIDE_MS), .SlideTick) }
+                if bench { sh.every("bench", std.time.millis(16), .Tick) }
+            },
+            |_id: ui.app.Main, s: State, mut v: ui.View<Msg>| { draw(s, mut v) },
+            |mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>| {
+                cmds = update(mut s, move msg, move cmds)
+                if s.toast_id != toast_seen && !s.toast.is_empty() {
+                    cmds.after(std.time.millis(2200), .ToastDone { id: s.toast_id })
+                }
+            },
+        )
+        if !more { break }
+
+        let dirty = false
+        let host = r.window_handle(ui.app.MAIN)
+        let alive = r.with_window(ui.app.MAIN) { mut sh =>
+            if !opened {
+                opened = true
+                AppSys.start(host)
+                if bench { report("window_open_ms", ms_since(started)) }
+                dirty = true
+            }
+            let toast_before = state.toast_id
+            if drain_input(mut state, mut gpu, mut path_buf) { dirty = true }
+            perform(mut state, mut gpu)
+            if state.toast_id != toast_before { dirty = true }
+            flush_retired(mut gpu, mut sh)
+
+            let changed = false
+            if state.names.len() > 0 && (state.selected != shown || gpu.generation != shown_generation) {
+                // A turned picture or later PDF page must not be cached as the original.
+                if (shown_page > 0 || shown_turns > 0) && shown < state.names.len() { forget_photo(mut state, mut gpu, shown) }
+                shown = state.selected
+                shown_generation = gpu.generation
+                shown_page = 0
+                shown_turns = 0
+                selected_at = std.perf.now_ns()
+                waiting = false
+                drop_full(mut gpu)
+                MediaSys.video_close()
+                state.is_video = is_video(state.names[shown])
+                state.pos_ms = 0
+                state.dur_ms = 0
+                state.pages = 0
+                state.details = details_of(std.path.join(state.folder, state.names[shown]), mut path_buf)
+                if state.is_video {
+                    state.main = ui.ImageId.none()
+                    if MediaSys.video_open(std.path.join(state.folder, state.names[shown]), if state.immersive { 1 } else { 0 }) != 0 {
+                        say(mut state, "Cannot play this video")
+                    }
+                    if state.muted { MediaSys.video_mute(1) }
+                    frames = 0
+                } else {
+                    // The previous picture stays up until this one is decoded.
+                    waiting = true
+                }
+                shown_at = selected_at
+                changed = true
+                dirty = true
+            }
+            if (state.page != shown_page || state.turns != shown_turns) && !state.is_video {
+                shown_page = state.page
+                shown_turns = state.turns
+                forget_photo(mut state, mut gpu, shown)
+                drop_full(mut gpu)
+                waiting = true
+                changed = true
+                dirty = true
+            }
+
+            // A window that grew needs sharper previews; a shrunk one keeps what it has.
+            let box_w = box_side(state.stage_w)
+            let box_h = box_side(state.stage_h)
+            // Wait for running decodes, which were sized for the old box.
+            if (box_w > state.box_w || box_h > state.box_h) && gpu.pending.is_empty() && AppSys.resizing() == 0 {
+                state.box_w = std.num.max(box_w, state.box_w)
+                state.box_h = std.num.max(box_h, state.box_h)
+                for i in 0..state.names.len() { forget_photo(mut state, mut gpu, i) }
+                waiting = !state.is_video
+                changed = true
+            }
+            if collect(mut state, mut gpu, mut sh) { dirty = true }
+            if waiting {
+                if state.photos.lookup(shown) is .Some(t) {
+                    waiting = false
+                    state.shown_count += 1
+                    state.main = t.id()
+                    state.main_w = t.w
+                    state.main_h = t.h
+                    state.source_w = t.source_w
+                    state.source_h = t.source_h
+                    state.pages = t.pages
+                    if t.slot == 0 { say(mut state, "Cannot open this file") }
+                    shown_at = std.perf.now_ns()
+                    if bench { load_ms.push(ms_since(selected_at)) }
+                    changed = true
+                    dirty = true
+                }
+            }
+            if !waiting && has_full(state, gpu) {
+                if gpu.full is .Some(t) {
+                    if t.slot != 0 && state.main != t.id() {
+                        state.main = t.id()
+                        dirty = true
+                    }
+                }
+            }
+            if !waiting { release_full(mut state, mut gpu) }
+            if changed { evict_photos(mut state, mut gpu) }
+            evict_thumbs(mut state, mut gpu)
+            request_wanted(state, mut gpu)
+
+            if state.is_video {
+                let w: u32 = 0
+                let h: u32 = 0
+                let buffer: u64 = 0
+                if MediaSys.video_frame(mut w, mut h, mut buffer) == 1 {
+                    // Zero copy: the decoder's surface becomes the Metal texture.
+                    if sh.bind_external(video_slot, ui.ExternalSource.PixelBuffer, buffer, true) {
+                        if bench && frames == 0 { report("video_first_frame_ms", ms_since(selected_at)) }
+                        frames += 1
+                        state.main = ui.ImageId.external(video_slot)
+                        state.main_w = w
+                        state.main_h = h
+                        state.source_w = w
+                        state.source_h = h
+                        dirty = true
+                    }
+                    MediaSys.release(buffer)
+                }
+                let pos: u32 = 0
+                let dur: u32 = 0
+                let playing: u32 = 0
+                MediaSys.video_info(mut pos, mut dur, mut playing)
+                if pos / 250 != state.pos_ms / 250 || dur != state.dur_ms || (playing == 1) != state.playing {
+                    state.pos_ms = pos
+                    state.dur_ms = dur
+                    state.playing = playing == 1
+                    dirty = true
+                }
+            }
+            busy = changed
+
+            let name = if state.selected < state.names.len() { state.names[state.selected].clone() } else { "Media Viewer" }
+            let width = AppSys.window_width()
+            if width > 0 && strip_count(width.to_f32()) != state.strip {
+                state.strip = strip_count(width.to_f32())
+                dirty = true
+            }
+            // Where the bars are, so that clicks and gestures know what they are over.
+            let above: u32 = if bars_shown(state) { 52 } else { 0 }
+            let below: u32 = if thumbs_shown(state) { 86 } else { 0 }
+            if state.is_video && bars_shown(state) { below += 42 }
+            let beside: u32 = if state.info_open && !state.immersive { 260 } else { 0 }
+            let count = state.names.len()
+            let now_flags: u32 = if count > 0 { 1 } else { 0 }
+            if state.slideshow { now_flags += 2 }
+            if state.info_open { now_flags += 4 }
+            if state.immersive { now_flags += 8 }
+            if bars_shown(state) { now_flags += 16 }
+            let now_subtitle = window_subtitle(state)
+            if name != title || now_subtitle != subtitle || zoomed(state) != zoom_flag || above != top || below != bottom || beside != right || now_flags != flags {
+                title = name.clone()
+                subtitle = now_subtitle.clone()
+                zoom_flag = zoomed(state)
+                top = above
+                bottom = below
+                right = beside
+                flags = now_flags
+                AppSys.state(if zoom_flag { 1 } else { 0 }, name, subtitle, top, bottom, right, flags)
+            }
+        }
+        if !alive { continue }
+
+        // Refit the picture when the stage changes size.
+        if stage_size(mut r) is .Some(size) {
+            if size.w != state.stage_w || size.h != state.stage_h {
+                state.stage_w = size.w
+                state.stage_h = size.h
+                dirty = true
+            }
+        }
+        toast_seen = state.toast_id
+        if dirty { r.invalidate(ui.app.MAIN) }
+
+        if bench {
+            if !thumbs_done && state.names.len() > 0 && state.thumbs.len() >= std.num.min(state.strip, state.names.len()) {
+                thumbs_done = true
+                report("visible_thumbs_ready_ms", ms_since(started))
+            }
+            let dwell: u64 = if state.is_video { 5000 } else { 700 }
+            if !waiting && state.names.len() > 0 && ms_since(shown_at) >= dwell {
+                if state.is_video { report("video_frames_in_5s", frames) }
+                if browsed >= state.names.len() { break }
+                browsed += 1
+                state.selected = (state.selected + 1) % state.names.len()
+                r.invalidate(ui.app.MAIN)
+            }
+        }
+    }
+    MediaSys.video_close()
+    if bench {
+        load_ms.sort()
+        report("photos_shown", load_ms.len())
+        if load_ms.len() > 0 {
+            report("photo_ready_ms_median", load_ms[load_ms.len() / 2])
+            report("photo_ready_ms_max", load_ms[load_ms.len() - 1])
+        }
+    }
+    0u8
+}

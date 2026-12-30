@@ -1,0 +1,297 @@
+namespace viewer
+
+const STAGE_KEY: str = "stage"
+
+/// Laid-out size of the picture area in the main window.
+fn stage_size(mut r: ui.app.Runner<ui.app.Main, Msg>) -> Option<ui.Size> {
+    let .Some(ix) = r.find_slot(ui.app.MAIN) else { return .None }
+    let id = ui.key("layers").child("root").child("middle").child("viewing").child(STAGE_KEY)
+    let slot = r.take_slot(ix)
+    if move slot is .Some(win) {
+        let found = win.session.scene.rect_of(id)
+        r.restore_slot(ix, move win)
+        if found is .Some(rect) {
+            if rect.w >= 2.0 && rect.h >= 2.0 { return .Some(ui.Size { w: rect.w, h: rect.h }) }
+        }
+    }
+    .None
+}
+
+/// A square toolbar button: SF Symbol, hover fill, tooltip-like accessible name.
+fn tool(mut v: ui.View<Msg>, key: str, symbol: str, label: str, active: bool, move msg: Msg) {
+    let t = ui.Theme.dark()
+    let st = v.style(ui.Style {
+        radius: 7.0,
+        bg: if active { .Some(ui.Color.over_srgb(t.surface, t.text, 0.16)) } else { .None },
+        hover_bg: .Some(ui.Color.over_srgb(t.surface, t.text, 0.10)),
+        pressed_bg: .Some(ui.Color.over_srgb(t.surface, t.text, 0.20)),
+        animate: true,
+    })
+    v.col(key, ui.Box { w: .Fixed { pt: 34.0 }, h: .Fixed { pt: 30.0 }, align: .Center, justify: .Center, style: st }) { mut v =>
+        v.on_click(move msg)
+        v.describe_label(label)
+        v.system_symbol("icon", symbol, 18.0, 14.0, 1u8, .StyleInk)
+    }
+}
+
+fn empty_state(s: State, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    let card = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x1c1c1eu32, 0.6)), radius: 16.0, pad: ui.Insets.all(32.0), border_w: 1.0, border: .Some(t.border), fade_enter: true })
+    let head = v.style(ui.Style { font: ui.Font.sized(17.0, 0u8), color: .Some(t.text) })
+    let dim = v.style(ui.Style { font: ui.Font.sized(12.0, 0u8), color: .Some(t.muted) })
+    let primary = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x2563ebu32, 1.0)),
+        hover_bg: .Some(ui.Color.from_rgb(0x3b82f6u32, 1.0)),
+        color: .Some(t.text), radius: 8.0, pad: ui.Insets.xy(18.0, 9.0), animate: true,
+    })
+    v.col("empty", ui.Box { w: .Hug, gap: 12.0, align: .Center, style: card }) { mut v =>
+        v.system_symbol("art", "photo.on.rectangle.angled", 56.0, 40.0, 0u8, .StyleInk)
+        v.text("head", if s.folder.is_empty() { "Open or drop a file or folder" } else { "No photos or videos here" }, head)
+        v.text("hint", "JPEG, PNG, HEIC, WebP, PDF, MP4, MOV and more", dim)
+        v.button_styled("choose", "Open", primary, .Run { cmd: CMD_OPEN })
+        v.text("key", "Cmd+O", dim)
+    }
+}
+
+/// A chevron at the side of the stage, faint until the pointer is over it.
+fn edge(mut v: ui.View<Msg>, key: str, symbol: str, label: str, cmd: u32) {
+    let st = v.style(ui.Style { opacity: 0.25, hover_opacity: .Some(1.0), radius: 8.0, animate: true })
+    v.col(key, ui.Box { w: .Fixed { pt: EDGE_W }, h: .Fill, align: .Center, justify: .Center, style: st }) { mut v =>
+        v.on_click(.Run { cmd })
+        v.describe_label(label)
+        v.system_symbol("icon", symbol, 24.0, 20.0, 1u8, .StyleInk)
+    }
+}
+
+fn picture(s: State, stage_w: f32, stage_h: f32, mut v: ui.View<Msg>) {
+    let clip = v.style(ui.Style { clip_children: true })
+    v.col(STAGE_KEY, ui.Box { h: .Fill, align: .Center, justify: .Center, style: clip }) { mut v =>
+        v.on_input_masked(ui.InputMask.of(.Down)) { move e: ui.InputEvent =>
+            match e.kind {
+                .Down { button, .. } => if button is .Left {
+                    ui.Reply.Send(Msg.Clicked)
+                } else {
+                    ui.Reply.Pass
+                }
+                _ => ui.Reply.Pass
+            }
+        }
+        if s.names.len() == 0 {
+            empty_state(s, mut v)
+        } else if !s.main.is_none() {
+            let size = fit(s.main_w, s.main_h, stage_w, stage_h)
+            let pic = v.style(ui.Style {
+                scale: s.zoom,
+                anchor_x: s.pan_x,
+                anchor_y: s.pan_y,
+                fade_enter: s.shown_count > 1,
+                // The outgoing picture fades as the next one fades in.
+                fade_exit: true,
+                animate: s.smooth_zoom,
+            })
+            // A new key per item, PDF page and turn makes each picture cross-fade.
+            let key = if s.is_video { "video" } else { "photo${s.selected}-${s.page}-${s.turns}" }
+            v.image_styled(key, size, s.main, pic)
+        }
+    }
+}
+
+/// Heights of the bars around the stage, and the width of each edge arrow.
+const TOOLBAR_H: f32 = 52.0
+const PLAYER_H: f32 = 42.0
+const STRIP_H: f32 = 86.0
+const EDGE_W: f32 = 36.0
+
+fn stage(s: State, panel_w: f32, mut v: ui.View<Msg>) {
+    let arrows = s.names.len() > 1 && !zoomed(s) && !s.immersive
+    // Read the window size here, not after layout, so a resize refits each frame.
+    let stage_w = v.width() - panel_w - if arrows { EDGE_W * 2.0 } else { 0.0 }
+    let bars = if s.immersive { 0.0 } else {
+        TOOLBAR_H + if s.is_video { PLAYER_H } else { 0.0 } + if s.autohide || s.names.len() == 0 { 0.0 } else { STRIP_H }
+    }
+    let stage_h = v.height() - bars
+    v.row("viewing", ui.Box { h: .Fill }) { mut v =>
+        if arrows { edge(mut v, "back", "chevron.left", "Previous", CMD_PREV) }
+        picture(s, stage_w, stage_h, mut v)
+        if arrows { edge(mut v, "forward", "chevron.right", "Next", CMD_NEXT) }
+    }
+}
+
+fn shortcut_line(mut v: ui.View<Msg>, key: str, keys: str, what: str) {
+    let t = ui.Theme.dark()
+    let k = v.style(ui.Style { font: ui.Font.sized(12.0, 0u8), color: .Some(t.text) })
+    let w = v.style(ui.Style { font: ui.Font.sized(12.0, 0u8), color: .Some(t.muted) })
+    v.row(key, ui.Box { gap: 12.0 }) { mut v =>
+        v.col("k", ui.Box { w: .Fixed { pt: 170.0 } }) { mut v => v.text("t", keys, k) }
+        v.col("w", ui.Box { w: .Fill }) { mut v => v.text("t", what, w) }
+    }
+}
+
+fn help_card(mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    let card = v.style(ui.Style { bg: .Some(t.surface), radius: 14.0, pad: ui.Insets.all(22.0), border_w: 1.0, border: .Some(t.border), fade_enter: true, fade_exit: true })
+    let head = v.style(ui.Style { font: ui.Font.sized(15.0, 0u8), color: .Some(t.text) })
+    v.col("help", ui.Box { w: .Fixed { pt: 480.0 }, gap: 6.0, style: card }) { mut v =>
+        v.on_click(.Run { cmd: CMD_HELP })
+        v.text("h1", "Keyboard", head)
+        shortcut_line(mut v, "a", "Left / Right, Space", "Previous / next (Space plays video)")
+        shortcut_line(mut v, "b", "Up / Down", "PDF page, else previous / next")
+        shortcut_line(mut v, "c", "Cmd + / Cmd -", "Zoom in / out")
+        shortcut_line(mut v, "d", "Cmd 0 / Cmd 9", "Actual size / fit")
+        shortcut_line(mut v, "e", "Cmd L / Cmd R", "Rotate (view only)")
+        shortcut_line(mut v, "f", "Cmd Delete, Cmd Z", "Move to Trash, undo")
+        shortcut_line(mut v, "g", "Cmd O, Cmd C, Shift Cmd R", "Open, copy, reveal")
+        shortcut_line(mut v, "h", "J K L, M", "Video: back, play, forward, mute")
+        shortcut_line(mut v, "i", "I, S, F, T, Esc", "Info, slideshow, full screen, thumbnails, back")
+        shortcut_line(mut v, "o", "Cmd P, Cmd E, Shift Cmd E", "Print, edit in Preview, export")
+        v.text("h2", "Trackpad and mouse", head)
+        shortcut_line(mut v, "j", "Swipe left / right", "Previous / next")
+        shortcut_line(mut v, "k", "Pinch, Cmd + scroll", "Zoom")
+        shortcut_line(mut v, "l", "Two fingers, or drag", "Pan when zoomed")
+        shortcut_line(mut v, "m", "Double click picture or bar", "Picture only, fill screen")
+        shortcut_line(mut v, "n", "Wheel, right click", "Step, menu")
+    }
+}
+
+fn info_panel(s: State, width: f32, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    let panel = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x1c1c1eu32, 0.45)), pad: ui.Insets.all(16.0), clip_children: true })
+    let label = v.style(ui.Style { font: ui.Font.sized(10.0, 0u8), color: .Some(t.subtle) })
+    let value = v.style(ui.Style { font: ui.Font.sized(12.0, 0u8), color: .Some(t.text) })
+    v.scroll("info", ui.Box { w: .Fixed { pt: width }, h: .Fill, gap: 3.0, style: panel }) { mut v =>
+        if s.selected < s.names.len() {
+            v.text("l0", "NAME", label)
+            v.text("v0", s.names[s.selected], value)
+            let lines = std.text.split(s.details, "\n")
+            for i in 0..lines.len() {
+                let parts = std.text.split(lines[i], "\t")
+                if parts.len() == 2 {
+                    v.spacer("s$i", .Fill, .Fixed { pt: 4.0 })
+                    v.text("l$i", parts[0], label)
+                    v.text("d$i", parts[1], value)
+                }
+            }
+        }
+    }
+}
+
+fn video_bar(s: State, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    let pill = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x1c1c1eu32, 0.72)), radius: 17.0, pad: ui.Insets.xy(12.0, 2.0), border_w: 1.0, border: .Some(ui.Color.from_rgb(0xffffffu32, 0.12)) })
+    let dim = v.style(ui.Style { font: ui.Font.sized(12.0, 0u8), color: .Some(t.muted) })
+    let at = if s.dur_ms == 0 { 0.0 } else { s.pos_ms.to_f32() / s.dur_ms.to_f32() }
+    let width = std.num.clamp(s.stage_w - 260.0, 160.0, 900.0)
+    v.row("player", ui.Box { h: .Fixed { pt: PLAYER_H }, align: .Center, justify: .Center }) { mut v =>
+        v.row("pill", ui.Box { w: .Hug, gap: 12.0, align: .Center, style: pill }) { mut v =>
+            tool(mut v, "play", if s.playing { "pause.fill" } else { "play.fill" }, "Play full screen, or pause", false, .Run { cmd: if s.playing { CMD_PLAY } else { CMD_PLAY_FULL } })
+            v.text("pos", clock(s.pos_ms), dim)
+            ui.kit.slider(mut v, "seek", "Seek", at, ui.kit.SliderSpec { width }, .Dark) { x: f32 =>
+                Msg.Seek { permille: std.num.clamp(x * 1000.0, 0.0, 1000.0).to_u32() }
+            }
+            v.text("dur", clock(s.dur_ms), dim)
+            tool(mut v, "mute", if s.muted { "speaker.slash.fill" } else { "speaker.wave.2.fill" }, "Mute (M)", s.muted, .Run { cmd: CMD_MUTE })
+        }
+    }
+}
+
+/// Thumbnails from edge to edge, directly on what is behind them.
+fn filmstrip(s: State, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    let pad = v.style(ui.Style { pad: ui.Insets.xy(6.0, 6.0) })
+    let chosen = v.style(ui.Style { bg: .Some(t.text), pad: ui.Insets.all(3.0), radius: 8.0, animate: true })
+    let plain = v.style(ui.Style { pad: ui.Insets.all(3.0), radius: 8.0, opacity: 0.85, hover_opacity: .Some(1.0), animate: true })
+    let visible = strip_count(v.width())
+    let count = std.num.min(visible, s.names.len())
+    // A full strip shares the width out exactly; a short one keeps square cells.
+    let cell = if count == visible {
+        (v.width() - 12.0 - 4.0 * (visible - 1).to_f32()) / visible.to_f32()
+    } else {
+        70.0
+    }
+    v.row("strip", ui.Box { h: .Fixed { pt: STRIP_H }, gap: 4.0, align: .Center, justify: .Center, style: pad }) { mut v =>
+        let first = strip_start(s.selected, s.names.len(), visible)
+        for i in first..first + count {
+            let st = if i == s.selected { chosen } else { plain }
+            v.col("t$i", ui.Box { w: .Fixed { pt: cell }, h: .Fixed { pt: 72.0 }, align: .Center, justify: .Center, style: st }) { mut v =>
+                v.on_click(.Pick { at: i })
+                v.describe_label(s.names[i])
+                if s.thumbs.lookup(i) is .Some(t) {
+                    v.image("img", ui.Size { w: std.num.min(cell - 4.0, 68.0), h: 66.0 }, t.id())
+                } else {
+                    v.system_symbol("wait", "photo", 24.0, 18.0, 0u8, .StyleInk)
+                }
+            }
+        }
+    }
+}
+
+/// The bars that lie over the picture: all of them in the full screen view,
+/// only the thumbnails when they auto-hide. `strip` and `player` run from 0
+/// (away) to 1, and each bar slides up from the edge as it grows.
+fn overlay(s: State, strip: f32, player: f32, mut v: ui.View<Msg>) {
+    let clip = v.style(ui.Style { clip_children: true })
+    v.col("over", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.spacer("middle", .Fill, .Fill)
+        if s.immersive && player > 0.01 {
+            v.col("playing", ui.Box { h: .Fixed { pt: PLAYER_H * player }, style: clip }) { mut v => video_bar(s, mut v) }
+        }
+        if strip > 0.01 {
+            v.col("thumbs", ui.Box { h: .Fixed { pt: STRIP_H * strip }, style: clip }) { mut v => filmstrip(s, mut v) }
+        }
+        if !s.immersive && s.is_video { v.spacer("player", .Fill, .Fixed { pt: PLAYER_H }) }
+    }
+}
+
+/// A short message floating under the title bar.
+fn toast(s: State, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    let note = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x2c2c2eu32, 0.92)), radius: 14.0, pad: ui.Insets.xy(14.0, 7.0), fade_enter: true, fade_exit: true })
+    let text = v.style(ui.Style { font: ui.Font.sized(12.0, 0u8), color: .Some(t.text) })
+    v.col("toasts", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v =>
+        v.spacer("below", .Fill, .Fixed { pt: TOOLBAR_H + 10.0 })
+        v.col("note", ui.Box { w: .Hug, style: note }) { mut v => v.text("msg", s.toast, text) }
+    }
+}
+
+fn big_play(mut v: ui.View<Msg>) {
+    let big = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x000000u32, 0.6)), hover_bg: .Some(ui.Color.from_rgb(0x2563ebu32, 0.9)), radius: 40.0, animate: true })
+    v.col("button", ui.Box { w: .Fixed { pt: 80.0 }, h: .Fixed { pt: 80.0 }, align: .Center, justify: .Center, style: big }) { mut v =>
+        v.on_click(.Run { cmd: CMD_PLAY_FULL })
+        v.describe_label("Play full screen")
+        v.system_symbol("icon", "play.fill", 40.0, 32.0, 1u8, .StyleInk)
+    }
+}
+
+fn draw(s: State, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    // No fill of its own, so the window's glass shows around the picture; the
+    // full screen view is black instead.
+    let root = v.style(ui.Style { bg: if s.immersive { .Some(ui.Color.from_rgb(0x000000u32, 1.0)) } else { .None }, color: .Some(t.text) })
+    let floating = s.immersive || s.autohide
+    let strip = v.spring("strip", if floating && thumbs_shown(s) { 1.0 } else { 0.0 }, motion.SETTLE)
+    let player = v.spring("playerbar", if s.immersive && s.is_video && s.pointer_active { 1.0 } else { 0.0 }, motion.SETTLE)
+    v.stack("layers", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+        v.col("root", ui.Box { h: .Fill, style: root }) { mut v =>
+            // The system toolbar lies over this strip of the window.
+            if !s.immersive { v.spacer("titlebar", .Fill, .Fixed { pt: TOOLBAR_H }) }
+            let open = v.spring("info", if s.info_open && s.names.len() > 0 && !s.immersive { 1.0 } else { 0.0 }, motion.SETTLE)
+            v.row("middle", ui.Box { h: .Fill }) { mut v =>
+                stage(s, 260.0 * open, mut v)
+                if open > 0.01 { info_panel(s, 260.0 * open, mut v) }
+            }
+            if !s.immersive {
+                if s.is_video { video_bar(s, mut v) }
+                if !s.autohide && s.names.len() > 0 { filmstrip(s, mut v) }
+            }
+        }
+        if floating && (strip > 0.01 || player > 0.01) { overlay(s, strip, player, mut v) }
+        if s.is_video && !s.playing && !s.immersive {
+            // Its own full size layer, which is what centres the button.
+            v.col("bigplay", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v => big_play(mut v) }
+        }
+        if !s.toast.is_empty() { toast(s, mut v) }
+        if s.help_open {
+            v.col("overlay", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v => help_card(mut v) }
+        }
+    }
+}

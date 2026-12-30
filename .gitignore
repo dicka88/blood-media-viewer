@@ -1,0 +1,15 @@
+.blood/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+/viewer
+
+build/
+build/
+dist/
+graphify-out/
+.DS_Store

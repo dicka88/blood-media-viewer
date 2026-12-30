@@ -1,0 +1,102 @@
+# Media Viewer
+
+A small, fast photo, video and PDF viewer for macOS, written in [Blood](https://blood-lang.org) and drawn with Metal. It is meant as a lightweight alternative to Preview for looking through a folder.
+
+![Main window](docs/screenshots/main.png)
+
+## Features
+
+- **Folder browsing:** open a file or a folder (or drag it onto the window) and step through everything in it
+- **Formats:** JPEG, PNG, HEIC/HEIF, GIF (first frame), WebP, TIFF, BMP, camera RAW (DNG, CR2, CR3, NEF, ARW, RAF, ORF, RW2), PDF, MP4, MOV, M4V
+- **Native look:** macOS toolbar, glass window background, thumbnail strip that can auto-hide
+- **Full screen:** double-click a picture to see only the picture; controls come back when the pointer moves
+- **Trackpad:** pinch to zoom, swipe to change file, two fingers to pan
+- **Info panel:** dimensions, color, camera and lens data, GPS, video codecs, PDF properties
+- **File actions:** rotate, copy, move to Trash with undo, reveal in Finder, print, export, set as desktop picture, edit in Preview
+- **Usage menu:** memory and disk use of the app and the Mac
+- **Open at Login:** optional, starts hidden so the first file opens quickly
+
+| Info panel | Video |
+| --- | --- |
+| ![Info panel](docs/screenshots/info.png) | ![Video](docs/screenshots/video.png) |
+
+![Full screen](docs/screenshots/fullscreen.png)
+
+## Install
+
+Requires an **Apple silicon** Mac with macOS 15 or later. It has been tested on macOS 27 only.
+
+1. Download `Media-Viewer-0.4.0-macos-arm64.zip` from [Releases](../../releases/latest).
+2. Unzip it and move **Media Viewer** to `/Applications`.
+3. The app is signed ad hoc and **not notarized**, so macOS blocks the first launch. Open **System Settings → Privacy & Security** and click **Open Anyway**, or remove the quarantine flag:
+
+   ```sh
+   xattr -dr com.apple.quarantine "/Applications/Media Viewer.app"
+   ```
+
+To make it the default viewer for a type: select a file in Finder, press **Cmd+I**, choose Media Viewer under **Open with**, then **Change All**.
+
+## Shortcuts
+
+| Keys | Action |
+| --- | --- |
+| Left / Right | Previous / next file |
+| Space | Next file, or play / pause a video |
+| Up / Down | PDF page, otherwise previous / next |
+| F, Enter, double-click | Full screen picture |
+| Esc | Back |
+| Cmd + / Cmd - | Zoom in / out |
+| Cmd 0 / Cmd 9 | Actual size / fit |
+| Cmd L / Cmd R | Rotate (view only, the file is not changed) |
+| I / S / T | Info / slideshow / auto-hide thumbnails |
+| J K L, M | Video: back, play, forward, mute |
+| Cmd O / Cmd C / Shift Cmd R | Open / copy / reveal in Finder |
+| Cmd Delete / Cmd Z | Move to Trash / undo |
+| Cmd P / Cmd E / Shift Cmd E | Print / edit in Preview / export |
+| ? | Show all shortcuts |
+
+Cmd+W hides the app, so the next file opens fast. Cmd+Q quits.
+
+## Build from source
+
+You need Xcode (or the Command Line Tools) and the Blood **0.0.28** toolchain. Blood is pre-alpha, so other versions may not compile this code.
+
+```sh
+curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.28
+git clone https://github.com/dicka88/blood-media-viewer.git
+cd blood-media-viewer
+./build-app.sh            # builds "build/Media Viewer.app"
+./build-app.sh --install  # also copies it to /Applications
+```
+
+Run the checks with `blood check`, `blood test` and `blood lint`.
+
+## How it is put together
+
+| File | Role |
+| --- | --- |
+| `main.blood` | App loop and the bridge to the native code |
+| `state.blood` | State, commands and tests |
+| `view.blood` | UI, built with Blood's `pkg/ui` |
+| `gpu.blood` | Texture cache and prefetch |
+| `media.m` | Decoding with ImageIO, Core Image on Metal, PDFKit and AVFoundation |
+| `native.m` | Toolbar, menus, trackpad, file actions and window behaviour |
+
+Video frames and photos reach Metal through shared pixel buffers, without a CPU copy.
+
+## Performance
+
+Approximate figures from an M1 Pro, measured during development on builds before the 0.4.0 toolbar and glass:
+
+- Cold start to first picture: about 0.6–0.7 s
+- Opening a file while the app is running: about 0.35 s
+- Clean release build: 25–28 s; after a one-line change: about 1.5 s
+- App size: about 2.3 MB
+
+## Limitations
+
+- macOS on Apple silicon only
+- A viewer, not an editor: no annotation, cropping or PDF text selection
+- Subfolders are not scanned
+- SVG files are offered by "Open With" but are not supported
+- Some window and input behaviour relies on workarounds for gaps in the pre-alpha UI toolkit, which a new Blood version may break
