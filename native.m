@@ -18,9 +18,11 @@ enum {
     CmdFit, CmdRotateLeft, CmdRotateRight, CmdInfo, CmdSlideshow, CmdCopy, CmdReveal,
     CmdTrash, CmdUndo, CmdPlay, CmdMute, CmdHelp, CmdEscape, CmdUp, CmdDown, CmdSpace,
     CmdSeekBack, CmdSeekForward, CmdPrint, CmdExport, CmdEdit, CmdWallpaper, CmdHidden,
-    CmdImmerse, CmdThumbs, CmdPlayFull, CmdNewWindow,
-    // Gestures carry x and y.
-    EvPinch = 40, EvSmartZoom, EvPan, EvWheelZoom, EvOpenPath, EvResize, EvChrome, EvFullscreen,
+    CmdImmerse, CmdThumbs, CmdPlayFull, CmdNewWindow, CmdGrid, CmdSubfolders, CmdLoop, CmdReverse,
+    CmdSortName = 60, CmdSortDate, CmdSortSize, CmdSlower, CmdFaster, CmdStepBack, CmdStepForward,
+    CmdQuieter, CmdLouder, CmdMoveShown, CmdCopyShown,
+    CmdRate = 80,    // plus 0 to 5 stars
+    CmdFilter = 90,  // plus 0 for all, 1 to 5 for at least that many stars, 6 for unrated
 };
 
 @interface VpEvent : NSObject
@@ -43,7 +45,11 @@ static NSRect g_unzoomed;
 static NSTimer *g_animation;
 static NSToolbar *g_toolbar;
 static uint32_t g_flags;
-enum { FlagHas = 1, FlagSlideshow = 2, FlagInfo = 4, FlagImmersive = 8, FlagBars = 16, FlagAutohide = 32 };
+enum { FlagHas = 1, FlagSlideshow = 2, FlagInfo = 4, FlagImmersive = 8, FlagBars = 16, FlagAutohide = 32,
+       FlagSubfolders = 64, FlagGrid = 128, FlagReverse = 256, FlagLoop = 512 };
+// Above them: two bits for the sort order, then three for the filter.
+static uint32_t vp_sort_order(void) { return g_flags >> 10 & 3; }
+static uint32_t vp_filter(void) { return g_flags >> 12 & 7; }
 
 // The toolkit's own backdrop call (its GlassKnobs): real system glass behind the window.
 typedef struct { float glass, frost, tint, radius; uint32_t rgb, style, appearance; } VpGlass;
@@ -52,9 +58,9 @@ extern uint64_t blood_ui_set_glass(uint64_t host, const VpGlass *knobs, uint64_t
 static unsigned g_edges;
 static CGPoint g_grab;
 static NSRect g_start;
-static NSURL *g_trashed_from, *g_trashed_to;
+static BOOL g_from_grid;
 
-static void vp_push(uint32_t kind, float x, float y, NSString *path) {
+void vp_push(uint32_t kind, float x, float y, NSString *path) {
     if (!g_events) g_events = [NSMutableArray array];
     VpEvent *e = [VpEvent new];
     e.kind = kind;
@@ -114,7 +120,13 @@ static BOOL vp_started_in_background(void) {
 @end
 @implementation VpMenuTarget
 - (BOOL)validateMenuItem:(NSMenuItem *)item {
-    if (item.tag == CmdThumbs) item.state = g_flags & FlagAutohide ? NSControlStateValueOn : NSControlStateValueOff;
+    uint32_t c = (uint32_t)item.tag;
+    BOOL on = (c == CmdThumbs && (g_flags & FlagAutohide)) || (c == CmdSubfolders && (g_flags & FlagSubfolders)) ||
+              (c == CmdGrid && (g_flags & FlagGrid)) || (c == CmdReverse && (g_flags & FlagReverse)) ||
+              (c == CmdLoop && (g_flags & FlagLoop)) ||
+              (c >= CmdSortName && c <= CmdSortSize && c - CmdSortName == vp_sort_order()) ||
+              (c >= CmdFilter && c <= CmdFilter + 6 && c - CmdFilter == vp_filter());
+    if (c) item.state = on ? NSControlStateValueOn : NSControlStateValueOff;
     return YES;
 }
 - (void)run:(NSMenuItem *)item { vp_push((uint32_t)item.tag, 0, 0, nil); }
@@ -177,8 +189,57 @@ static NSMenu *vp_menu_at(NSMenu *bar, NSString *title, NSInteger index) {
     return menu;
 }
 
+static NSMenu *vp_submenu(NSMenu *menu, NSString *title) {
+    NSMenuItem *holder = [menu addItemWithTitle:title action:nil keyEquivalent:@""];
+    holder.submenu = [[NSMenu alloc] initWithTitle:title];
+    return holder.submenu;
+}
+
+static NSString *vp_star_text(int stars) { return [@"★★★★★" substringToIndex:(NSUInteger)stars]; }
+
+static void vp_fill_order_menus(NSMenu *m) {
+    NSMenu *sort = vp_submenu(m, @"Sort By");
+    vp_item(sort, @"Name", CmdSortName, @"", 0);
+    vp_item(sort, @"Date Modified, Newest First", CmdSortDate, @"", 0);
+    vp_item(sort, @"Size, Largest First", CmdSortSize, @"", 0);
+    [sort addItem:NSMenuItem.separatorItem];
+    vp_item(sort, @"Reverse Order", CmdReverse, @"", 0);
+    NSMenu *filter = vp_submenu(m, @"Show Only");
+    vp_item(filter, @"All Files", CmdFilter, @"0", NSEventModifierFlagOption);
+    for (int n = 1; n <= 5; n++) {
+        vp_item(filter, n < 5 ? [vp_star_text(n) stringByAppendingString:@" and Up"] : vp_star_text(n), CmdFilter + (uint32_t)n,
+                [NSString stringWithFormat:@"%d", n], NSEventModifierFlagOption);
+    }
+    vp_item(filter, @"Unrated", CmdFilter + 6, @"6", NSEventModifierFlagOption);
+    vp_item(m, @"Include Subfolders", CmdSubfolders, @"d", 0);
+}
+
+static void vp_fill_rate_menu(NSMenu *m) {
+    for (int n = 1; n <= 5; n++) {
+        vp_item(m, vp_star_text(n), CmdRate + (uint32_t)n, [NSString stringWithFormat:@"%d", n], 0);
+    }
+    vp_item(m, @"No Rating", CmdRate, @"`", 0);
+}
+
+static void vp_fill_video_menu(NSMenu *m) {
+    vp_item(m, @"Play or Pause", CmdPlay, @"k", 0);
+    vp_item(m, @"Repeat", CmdLoop, @"r", 0);
+    [m addItem:NSMenuItem.separatorItem];
+    vp_item(m, @"Slower", CmdSlower, @"[", 0);
+    vp_item(m, @"Faster", CmdFaster, @"]", 0);
+    vp_item(m, @"Previous Frame", CmdStepBack, @",", 0);
+    vp_item(m, @"Next Frame", CmdStepForward, @".", 0);
+    [m addItem:NSMenuItem.separatorItem];
+    vp_item(m, @"Volume Up", CmdLouder, [NSString stringWithFormat:@"%C", (unichar)NSUpArrowFunctionKey], NSEventModifierFlagShift);
+    vp_item(m, @"Volume Down", CmdQuieter, [NSString stringWithFormat:@"%C", (unichar)NSDownArrowFunctionKey], NSEventModifierFlagShift);
+    vp_item(m, @"Mute", CmdMute, @"m", 0);
+}
+
 static void vp_fill_view_menu(NSMenu *m) {
     NSEventModifierFlags cmd = NSEventModifierFlagCommand;
+    vp_item(m, @"Grid", CmdGrid, @"g", 0);
+    vp_fill_order_menus(m);
+    [m addItem:NSMenuItem.separatorItem];
     vp_item(m, @"Zoom In", CmdZoomIn, @"+", cmd);
     vp_item(m, @"Zoom Out", CmdZoomOut, @"-", cmd);
     vp_item(m, @"Actual Size", CmdActual, @"0", cmd);
@@ -210,8 +271,12 @@ static void vp_fill_file_menu(NSMenu *m) {
     vp_item(m, @"Print…", CmdPrint, @"p", cmd);
     vp_item(m, @"Set as Desktop Picture", CmdWallpaper, @"", 0);
     [m addItem:NSMenuItem.separatorItem];
+    vp_fill_rate_menu(vp_submenu(m, @"Rating"));
+    vp_item(m, @"Move All Shown Files To…", CmdMoveShown, @"m", cmd | NSEventModifierFlagShift);
+    vp_item(m, @"Copy All Shown Files To…", CmdCopyShown, @"c", cmd | NSEventModifierFlagShift);
+    [m addItem:NSMenuItem.separatorItem];
     vp_item(m, @"Move to Trash", CmdTrash, @"\b", cmd);
-    vp_item(m, @"Undo Move to Trash", CmdUndo, @"z", cmd);
+    vp_item(m, @"Undo Move", CmdUndo, @"z", cmd);
 }
 
 typedef struct { __unsafe_unretained NSString *name, *symbol, *label; uint32_t command; } VpTool;
@@ -220,6 +285,7 @@ static const VpTool g_tools[] = {
     {@"rotate", @"rotate.right", @"Rotate", CmdRotateRight},
     {@"zout", @"minus.magnifyingglass", @"Zoom Out", CmdZoomOut},
     {@"zin", @"plus.magnifyingglass", @"Zoom In", CmdZoomIn},
+    {@"grid", @"square.grid.3x3", @"Grid", CmdGrid},
     {@"slides", @"play.rectangle", @"Slideshow", CmdSlideshow},
     {@"copy", @"doc.on.doc", @"Copy", CmdCopy},
     {@"trash", @"trash", @"Move to Trash", CmdTrash},
@@ -234,7 +300,7 @@ static const VpTool g_tools[] = {
 @end
 @implementation VpToolbar
 - (NSArray *)toolbarDefaultItemIdentifiers:(NSToolbar *)bar {
-    return @[ @"open", NSToolbarFlexibleSpaceItemIdentifier, @"rotate", @"zout", @"zin", NSToolbarSpaceItemIdentifier,
+    return @[ @"open", NSToolbarFlexibleSpaceItemIdentifier, @"grid", NSToolbarSpaceItemIdentifier, @"rotate", @"zout", @"zin", NSToolbarSpaceItemIdentifier,
               @"slides", @"copy", @"trash", @"reveal", NSToolbarSpaceItemIdentifier, @"thumbs", @"info", @"help" ];
 }
 - (NSArray *)toolbarAllowedItemIdentifiers:(NSToolbar *)bar { return [self toolbarDefaultItemIdentifiers:bar]; }
@@ -266,6 +332,7 @@ static void vp_sync_toolbar(void) {
         item.enabled = c == CmdOpen || c == CmdHelp || (g_flags & FlagHas);
         NSString *symbol = nil;
         if (c == CmdSlideshow) symbol = g_flags & FlagSlideshow ? @"pause.rectangle" : @"play.rectangle";
+        if (c == CmdGrid) symbol = g_flags & FlagGrid ? @"photo" : @"square.grid.3x3";
         if (c == CmdInfo) symbol = g_flags & FlagInfo ? @"info.circle.fill" : @"info.circle";
         if (c == CmdThumbs) symbol = g_flags & FlagAutohide ? @"rectangle" : @"rectangle.bottomthird.inset.filled";
         if (symbol) item.image = [NSImage imageWithSystemSymbolName:symbol accessibilityDescription:item.label];
@@ -377,7 +444,8 @@ static void vp_build_menus(void) {
     vp_item(go, @"Next", CmdNext, @"", 0);
     vp_item(go, @"First", CmdFirst, @"", 0);
     vp_item(go, @"Last", CmdLast, @"", 0);
-    NSMenu *usage = vp_menu_at(bar, @"Usage", 4);
+    vp_fill_video_menu(vp_menu_at(bar, @"Video", 4));
+    NSMenu *usage = vp_menu_at(bar, @"Usage", 5);
     g_usage = [VpUsage new];
     usage.delegate = g_usage;
     usage.autoenablesItems = YES;
@@ -388,14 +456,21 @@ static void vp_build_menus(void) {
 static uint32_t vp_key_command(NSEvent *e) {
     NSEventModifierFlags m = e.modifierFlags;
     BOOL cmd = (m & NSEventModifierFlagCommand) != 0;
-    BOOL shift = (m & NSEventModifierFlagShift) != 0;
+    BOOL shift = (m & NSEventModifierFlagShift) != 0, option = (m & NSEventModifierFlagOption) != 0;
     NSString *s = e.charactersIgnoringModifiers.lowercaseString;
     unichar c = s.length ? [s characterAtIndex:0] : 0;
+    // By position, as Option changes what the digit keys type.
+    static const uint16_t digits[7] = {29, 18, 19, 20, 21, 23, 22};
+    for (uint32_t n = 0; n < 7 && !cmd && !shift; n++) {
+        if (e.keyCode != digits[n]) continue;
+        if (option) return CmdFilter + n;
+        if (n >= 1 && n <= 5) return CmdRate + n;
+    }
     switch (e.keyCode) {
         case 123: return cmd ? CmdFirst : CmdPrev;
         case 124: return cmd ? CmdLast : CmdNext;
-        case 126: return CmdUp;
-        case 125: return CmdDown;
+        case 126: return shift ? CmdLouder : CmdUp;
+        case 125: return shift ? CmdQuieter : CmdDown;
         case 115: return CmdFirst;
         case 119: return CmdLast;
         case 116: return CmdUp;
@@ -408,7 +483,8 @@ static uint32_t vp_key_command(NSEvent *e) {
     if (cmd) {
         if (c == 'n') return CmdNewWindow;
         if (c == 'o') return CmdOpen;
-        if (c == 'c') return CmdCopy;
+        if (c == 'c') return shift ? CmdCopyShown : CmdCopy;
+        if (c == 'm' && shift) return CmdMoveShown;
         if (c == 'p') return CmdPrint;
         if (c == 'e') return shift ? CmdExport : CmdEdit;
         if (c == 'i') return CmdInfo;
@@ -422,6 +498,14 @@ static uint32_t vp_key_command(NSEvent *e) {
         if (c == '/' || c == '?') return CmdHelp;
         return 0;
     }
+    if (c == 'g') return CmdGrid;
+    if (c == 'd') return CmdSubfolders;
+    if (c == 'r') return CmdLoop;
+    if (c == '[') return CmdSlower;
+    if (c == ']') return CmdFaster;
+    if (c == ',') return CmdStepBack;
+    if (c == '.') return CmdStepForward;
+    if (c == '`') return CmdRate;
     if (c == 'i') return CmdInfo;
     if (c == 'f') return CmdImmerse;
     if (c == 't') return CmdThumbs;
@@ -598,6 +682,10 @@ static void vp_scroll(NSEvent *e) {
     static BOOL fired;
     BOOL precise = e.hasPreciseScrollingDeltas;
     CGFloat dx = e.scrollingDeltaX, dy = e.scrollingDeltaY;
+    if (g_flags & FlagGrid) {
+        if (dy != 0) vp_push(EvScroll, 0, (float)(precise ? dy : dy * 40), nil);
+        return;
+    }
     if (e.modifierFlags & NSEventModifierFlagCommand) {
         vp_push(EvWheelZoom, 0, (float)(precise ? dy / 200.0 : dy / 10.0), nil);
     } else if (g_zoomed) {
@@ -657,6 +745,9 @@ static NSEvent *vp_monitor(NSEvent *e) {
                 g_start = g_window.frame;
                 return nil;
             }
+            // The first click opened the picture from the grid; the second does nothing.
+            if (e.clickCount == 1) g_from_grid = (g_flags & FlagGrid) != 0;
+            if (e.clickCount > 1 && g_from_grid && e.locationInWindow.y < g_window.contentView.bounds.size.height - g_top) return nil;
             return e.clickCount == 2 ? vp_double_click(e) : e;
         case NSEventTypeLeftMouseUp:
             if (!g_edges) return e;
@@ -671,6 +762,9 @@ static NSEvent *vp_monitor(NSEvent *e) {
             if (g_zoomed && vp_over_stage(e)) vp_push(EvPan, (float)e.deltaX, (float)e.deltaY, nil);
             return e;
         case NSEventTypeRightMouseDown: {
+            // In the grid the menu is for the picture under the pointer.
+            vp_push(EvPoint, (float)e.locationInWindow.x,
+                    (float)(g_window.contentView.bounds.size.height - e.locationInWindow.y), nil);
             NSMenu *menu = [[NSMenu alloc] initWithTitle:@""];
             vp_fill_file_menu(menu);
             [menu addItem:NSMenuItem.separatorItem];
@@ -769,6 +863,8 @@ uint32_t vp_resizing(void) { return g_edges != 0 || g_animation != nil; }
 
 uint32_t vp_window_width(void) { return (uint32_t)g_window.contentView.bounds.size.width; }
 
+uint32_t vp_window_height(void) { return (uint32_t)g_window.contentView.bounds.size.height; }
+
 float vp_window_scale(void) { return g_window ? (float)g_window.backingScaleFactor : 2; }
 
 void vp_fullscreen(uint32_t on) {
@@ -791,25 +887,6 @@ void vp_app_state(uint32_t zoomed, const uint8_t *title, size_t title_len, const
     if (t && g_window) g_window.title = t;
     if (sub && g_window) g_window.subtitle = sub;
     vp_sync_toolbar();
-}
-
-// The Trash keeps the file recoverable; the last one can be put straight back.
-int32_t vp_trash(const uint8_t *path, size_t path_len) {
-    NSString *s = [[NSString alloc] initWithBytes:path length:path_len encoding:NSUTF8StringEncoding];
-    if (!s) return -1;
-    NSURL *from = [NSURL fileURLWithPath:s], *to = nil;
-    if (![NSFileManager.defaultManager trashItemAtURL:from resultingItemURL:&to error:NULL]) return -2;
-    g_trashed_from = from;
-    g_trashed_to = to;
-    return 0;
-}
-
-int32_t vp_untrash(uint8_t *path, size_t path_cap, uint64_t *path_len) {
-    if (!g_trashed_to) return 0;
-    if (![NSFileManager.defaultManager moveItemAtURL:g_trashed_to toURL:g_trashed_from error:NULL]) return 0;
-    vp_copy_path(g_trashed_from.path, path, path_cap, path_len);
-    g_trashed_to = nil;
-    return 1;
 }
 
 static NSURL *vp_file(const uint8_t *path, size_t len) {

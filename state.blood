@@ -12,6 +12,9 @@ pub enum Msg {
     Run { cmd: u32 }
     Pick { at: u64 }
     Seek { ms: u32 }
+    Volume { percent: u32 }
+    /// A click on the grid.
+    Open { at: u64 }
     Clicked
     SlideTick
     Tick
@@ -54,6 +57,10 @@ pub const CMD_IMMERSE: u32 = 32
 pub const CMD_THUMBS: u32 = 33
 pub const CMD_PLAY_FULL: u32 = 34
 pub const CMD_NEW_WINDOW: u32 = 35
+pub const CMD_GRID: u32 = 36
+pub const CMD_SUBFOLDERS: u32 = 37
+pub const CMD_LOOP: u32 = 38
+pub const CMD_REVERSE: u32 = 39
 pub const EV_PINCH: u32 = 40
 pub const EV_SMART_ZOOM: u32 = 41
 pub const EV_PAN: u32 = 42
@@ -62,6 +69,29 @@ pub const EV_OPEN_PATH: u32 = 44
 pub const EV_RESIZE: u32 = 45
 pub const EV_CHROME: u32 = 46
 pub const EV_FULLSCREEN: u32 = 47
+pub const EV_LISTED: u32 = 48
+pub const EV_SAY: u32 = 49
+pub const EV_SCROLL: u32 = 50
+pub const EV_CELL: u32 = 51
+pub const EV_POINT: u32 = 52
+pub const CMD_SORT_NAME: u32 = 60
+pub const CMD_SORT_DATE: u32 = 61
+pub const CMD_SORT_SIZE: u32 = 62
+pub const CMD_SLOWER: u32 = 63
+pub const CMD_FASTER: u32 = 64
+pub const CMD_STEP_BACK: u32 = 65
+pub const CMD_STEP_FORWARD: u32 = 66
+pub const CMD_QUIETER: u32 = 67
+pub const CMD_LOUDER: u32 = 68
+pub const CMD_MOVE_SHOWN: u32 = 69
+pub const CMD_COPY_SHOWN: u32 = 70
+/// Plus 0 to 5 stars.
+pub const CMD_RATE: u32 = 80
+/// Plus a filter, as in library.blood.
+pub const CMD_FILTER: u32 = 90
+
+/// Playing speeds, in percent.
+const SPEEDS: [u32; 7] = [25, 50, 75, 100, 125, 150, 200]
 
 /// What `update` cannot do itself: dialogs, the file system, the player.
 @derive(Copy)
@@ -78,11 +108,42 @@ pub struct Wants {
     pub seek: Option<u32> = .None
     pub fullscreen: Option<bool> = .None
     pub save_prefs: bool = false
+    /// Stars for the selected file; the ones it has already take them away.
+    pub rate: Option<u32> = .None
+    /// The order or the filter changed.
+    pub arrange: bool = false
+    /// Subfolders were switched on or off.
+    pub relist: bool = false
+    /// Move or copy every file shown.
+    pub batch: u32 = 0
+    /// Frames to step a video by.
+    pub step: i32 = 0
+    /// Repeat, speed or volume changed.
+    pub player: bool = false
 }
 
 pub struct State {
     pub folder: str
+    /// Every file of the folder, in order.
+    pub all: Vec<Item>
+    /// The files that pass the filter, and where each is in `all`.
     pub names: Vec<str>
+    pub which: Vec<u64>
+    pub sort: u32
+    pub reverse: bool
+    pub filter: u32
+    pub subfolders: bool
+    /// A file to select as soon as it is listed.
+    pub want: str
+    /// All files as a grid, and how far it is scrolled.
+    pub grid: bool
+    pub grid_y: f32
+    /// Rows of the grid that are decoded, for `cell_cols` columns.
+    pub cells: Map<u64, GridRow>
+    pub cell_cols: u64
+    /// Size of the window's content.
+    pub win_w: f32
+    pub win_h: f32
     pub selected: u64
     pub thumbs: Map<u64, Tex>
     pub photos: Map<u64, Tex>
@@ -137,6 +198,12 @@ pub struct State {
     pub dur_ms: u32
     pub playing: bool
     pub muted: bool
+    /// The picture on screen is an animation.
+    pub animated: bool
+    pub repeat: bool
+    /// Both in percent.
+    pub speed: u32
+    pub volume: u32
     pub toast: str
     pub toast_id: u64
     pub wants: Wants
@@ -144,11 +211,12 @@ pub struct State {
 
 pub fn State.new() -> State {
     State {
-        folder: "", names: [], selected: 0, thumbs: Map.new(), photos: Map.new(),
+        folder: "", all: [], names: [], which: [], sort: SORT_NAME, reverse: false, filter: FILTER_ALL, subfolders: false, want: "",
+        grid: false, grid_y: 0.0, cells: Map.new(), cell_cols: 0, win_w: 1180.0, win_h: 800.0, selected: 0, thumbs: Map.new(), photos: Map.new(),
         main: ui.ImageId.none(), main_w: 0, main_h: 0, source_w: 0, source_h: 0, enlarge: false, scale: 2.0, is_video: false,
         stage_x: 0.0, stage_y: 52.0, video_native: false, stage_w: 1076.0, stage_h: 560.0, box_w: 2304, box_h: 1536, zoom: 1.0, pan_x: 0.5, pan_y: 0.5, smooth_zoom: true,
         turns: 0, page: 0, pages: 0, shown_count: 0, details: "", info_open: false, immersive: false, pointer_active: false, pointer_low: false, autohide: false, fullscreen: false, strip: 15, help_open: false, slideshow: false,
-        pos_ms: 0, dur_ms: 0, playing: false, muted: false, toast: "", toast_id: 0, wants: Wants {},
+        pos_ms: 0, dur_ms: 0, playing: false, muted: false, animated: false, repeat: true, speed: 100, volume: 100, toast: "", toast_id: 0, wants: Wants {},
     }
 }
 
@@ -162,6 +230,12 @@ pub fn is_media(name: str) -> bool {
         || low.ends_with(".tga") || low.ends_with(".exr") || low.ends_with(".pdf") || is_raw(low) || is_video(name)
 }
 
+/// Kinds of pictures that can hold an animation.
+pub fn may_animate(name: str) -> bool {
+    let low = std.text.ascii_lower_str(name)
+    low.ends_with(".gif") || low.ends_with(".webp") || low.ends_with(".png") || low.ends_with(".avif")
+}
+
 /// Camera raw files, decoded by the system like any other picture.
 fn is_raw(low: str) -> bool {
     low.ends_with(".dng") || low.ends_with(".cr2") || low.ends_with(".cr3") || low.ends_with(".nef")
@@ -172,6 +246,9 @@ pub fn is_video(name: str) -> bool {
     let low = std.text.ascii_lower_str(name)
     low.ends_with(".mp4") || low.ends_with(".mov") || low.ends_with(".m4v")
 }
+
+/// The small letter for an ASCII capital.
+fn small(c: u8) -> u8 { if c >= 65 && c <= 90 { c + 32 } else { c } }
 
 fn is_digit(c: u8) -> bool { c >= 48 && c <= 57 }
 
@@ -196,32 +273,32 @@ fn skip_zeros(s: str, from: u64) -> u64 {
 /// Order of two file names as people read them: numbers by value, and capitals
 /// beside small letters.
 pub fn name_order(a: str, b: str) -> std.Ordering {
-    let x = std.text.ascii_lower_str(a)
-    let y = std.text.ascii_lower_str(b)
     let i: u64 = 0
     let j: u64 = 0
     loop {
-        if i >= x.len() || j >= y.len() { break }
-        if is_digit(x.byte(i)) && is_digit(y.byte(j)) {
-            i = skip_zeros(x, i)
-            j = skip_zeros(y, j)
-            let end_i = digits_end(x, i)
-            let end_j = digits_end(y, j)
+        if i >= a.len() || j >= b.len() { break }
+        if is_digit(a.byte(i)) && is_digit(b.byte(j)) {
+            i = skip_zeros(a, i)
+            j = skip_zeros(b, j)
+            let end_i = digits_end(a, i)
+            let end_j = digits_end(b, j)
             // Without leading zeros the longer number is the larger one.
             if end_i - i != end_j - j { return (end_i - i).cmp(end_j - j) }
             loop {
                 if i >= end_i { break }
-                if x.byte(i) != y.byte(j) { return x.byte(i).cmp(y.byte(j)) }
+                if a.byte(i) != b.byte(j) { return a.byte(i).cmp(b.byte(j)) }
                 i += 1
                 j += 1
             }
         } else {
-            if x.byte(i) != y.byte(j) { return x.byte(i).cmp(y.byte(j)) }
+            let x = small(a.byte(i))
+            let y = small(b.byte(j))
+            if x != y { return x.cmp(y) }
             i += 1
             j += 1
         }
     }
-    if x.len() - i != y.len() - j { return (x.len() - i).cmp(y.len() - j) }
+    if a.len() - i != b.len() - j { return (a.len() - i).cmp(b.len() - j) }
     a.cmp(b)
 }
 
@@ -239,8 +316,11 @@ pub fn strip_start(selected: u64, count: u64, visible: u64) -> u64 {
 
 /// The line under the file name in the title bar.
 pub fn window_subtitle(s: State) -> str {
-    if s.selected >= s.names.len() { return "" }
+    if s.selected >= s.names.len() { return if s.filter == FILTER_ALL { "" } else { "Show only: ${filter_text(s.filter)}" } }
     let text = "${s.selected + 1} of ${s.names.len()}"
+    if stars_at(s, s.selected) > 0 { text = "$text · ${star_text(stars_at(s, s.selected))}" }
+    if s.filter != FILTER_ALL { text = "$text · Show only: ${filter_text(s.filter)}" }
+    if s.grid { return text }
     if s.pages > 1 { text = "$text · Page ${s.page + 1} of ${s.pages}" }
     if scaled(s) { text = "$text · ${(s.zoom * 100.0).to_u32()}%" }
     text
@@ -249,7 +329,7 @@ pub fn window_subtitle(s: State) -> str {
 pub fn bars_shown(s: State) -> bool { !s.immersive || s.pointer_active }
 
 pub fn thumbs_shown(s: State) -> bool {
-    if s.names.len() == 0 { return false }
+    if s.names.len() == 0 || s.grid { return false }
     if s.immersive { return s.pointer_active }
     !(s.autohide || s.fullscreen) || s.pointer_low
 }
@@ -328,6 +408,7 @@ pub fn reset_view(mut s: State) {
 }
 
 fn select(mut s: State, at: u64) {
+    s.want = ""
     if at == s.selected { return }
     s.selected = at
     reset_view(mut s)
@@ -366,9 +447,52 @@ fn seek_by(mut s: State, ms: i64) {
     s.wants.seek = .Some(at.to_u32())
 }
 
+/// Sorts by `sort`; the order in use already is turned round.
+fn sort_by(mut s: State, sort: u32) {
+    s.reverse = if s.sort == sort { !s.reverse } else { false }
+    s.sort = sort
+    s.wants.arrange = true
+    s.wants.save_prefs = true
+}
+
+/// Moves `by` places through the speeds.
+fn change_speed(mut s: State, up: bool) {
+    let at: u64 = 0
+    for i in 0..SPEEDS.len() {
+        if SPEEDS[i] == s.speed { at = i }
+    }
+    if up && at + 1 < SPEEDS.len() { at += 1 }
+    if !up && at > 0 { at -= 1 }
+    s.speed = SPEEDS[at]
+    s.wants.player = true
+    say(mut s, "Speed ${speed_text(s.speed)}")
+}
+
+pub fn speed_text(percent: u32) -> str {
+    let rest = percent % 100
+    if rest == 0 { "${percent / 100}x" } else if rest % 10 == 0 { "${percent / 100}.${rest / 10}x" } else { "${percent / 100}.${rest}x" }
+}
+
+fn change_volume(mut s: State, by: i64) {
+    s.volume = std.num.clamp(s.volume.to_i64() + by, 0, 100).to_u32()
+    s.wants.player = true
+    if s.muted { s.wants.mute = true }
+    say(mut s, "Volume ${s.volume}%")
+}
+
 pub fn command(mut s: State, cmd: u32) {
     if s.help_open && (cmd == CMD_ESCAPE || cmd == CMD_HELP) {
         s.help_open = false
+        return
+    }
+    if s.grid && s.names.len() > 0 && grid_command(mut s, cmd) { return }
+    if cmd >= CMD_RATE && cmd <= CMD_RATE + 5 {
+        s.wants.rate = .Some(cmd - CMD_RATE)
+        return
+    }
+    if cmd >= CMD_FILTER && cmd <= CMD_FILTER + FILTER_UNRATED {
+        s.filter = cmd - CMD_FILTER
+        s.wants.arrange = true
         return
     }
     match cmd {
@@ -403,6 +527,30 @@ pub fn command(mut s: State, cmd: u32) {
             immerse(mut s)
         }
         CMD_COPY | CMD_PRINT | CMD_EXPORT | CMD_EDIT | CMD_WALLPAPER | CMD_NEW_WINDOW => s.wants.native = cmd
+        CMD_GRID => open_grid(mut s)
+        CMD_SORT_NAME => sort_by(mut s, SORT_NAME)
+        CMD_SORT_DATE => sort_by(mut s, SORT_DATE)
+        CMD_SORT_SIZE => sort_by(mut s, SORT_SIZE)
+        CMD_REVERSE => sort_by(mut s, s.sort)
+        CMD_SUBFOLDERS => {
+            s.subfolders = !s.subfolders
+            s.wants.relist = true
+            s.wants.save_prefs = true
+            say(mut s, if s.subfolders { "Subfolders included" } else { "Subfolders left out" })
+        }
+        CMD_MOVE_SHOWN | CMD_COPY_SHOWN => s.wants.batch = cmd
+        CMD_LOOP => {
+            s.repeat = !s.repeat
+            s.wants.player = true
+            s.wants.save_prefs = true
+            say(mut s, if s.repeat { "Repeat on" } else { "Repeat off" })
+        }
+        CMD_SLOWER => if s.is_video { change_speed(mut s, false) }
+        CMD_FASTER => if s.is_video { change_speed(mut s, true) }
+        CMD_QUIETER => if s.is_video { change_volume(mut s, -10) }
+        CMD_LOUDER => if s.is_video { change_volume(mut s, 10) }
+        CMD_STEP_BACK => if s.is_video { s.wants.step = -1 }
+        CMD_STEP_FORWARD => if s.is_video { s.wants.step = 1 }
         CMD_REVEAL => s.wants.reveal = true
         CMD_TRASH => s.wants.trash = true
         CMD_UNDO => s.wants.undo = true
@@ -428,7 +576,17 @@ pub fn command(mut s: State, cmd: u32) {
 
 /// Trackpad and mouse gestures reported by native.m.
 pub fn gesture(mut s: State, kind: u32, x: f32, y: f32) {
+    if s.grid && (kind == EV_PINCH || kind == EV_WHEEL_ZOOM || kind == EV_SMART_ZOOM || kind == EV_PAN) { return }
     match kind {
+        EV_SCROLL => {
+            s.grid_y -= y
+            keep_grid(mut s)
+        }
+        EV_POINT => if s.grid {
+            if grid_at(s, x, y) is .Some(at) { select(mut s, at) }
+        }
+        // The textures were already filled in; the window only has to be drawn again.
+        EV_CELL => {}
         EV_PINCH => set_zoom(mut s, s.zoom * (1.0 + x), false)
         EV_WHEEL_ZOOM => set_zoom(mut s, s.zoom * (1.0 + std.num.clamp(y, -0.5, 0.5)), false)
         EV_SMART_ZOOM => set_zoom(mut s, if zoomed(s) { 1.0 } else { 2.5 }, true)
@@ -456,6 +614,15 @@ fn update(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
         .Run { cmd } => command(mut s, cmd)
         .Pick { at } => if at < s.names.len() { select(mut s, at) }
         .Seek { ms } => s.wants.seek = .Some(ms)
+        .Volume { percent } => {
+            s.volume = percent
+            s.wants.player = true
+            if s.muted { s.wants.mute = true }
+        }
+        .Open { at } => if at < s.names.len() {
+            select(mut s, at)
+            s.grid = false
+        }
         // A double click also goes full screen (native.m); its two clicks cancel out here.
         .Clicked => if s.is_video { s.wants.play = true }
         // A video is left to play until it is about to loop.
@@ -571,6 +738,35 @@ test "subtitle counts the files and shows the zoom" {
     assert window_subtitle(s) == "1 of 2"
     set_zoom(mut s, 2.0, false)
     assert window_subtitle(s) == "1 of 2 · 200%"
+}
+
+test "speed and volume move in steps and stop at the ends" {
+    let s = State.new()
+    s.is_video = true
+    command(mut s, CMD_FASTER)
+    assert s.speed == 125 && speed_text(125) == "1.25x" && speed_text(150) == "1.5x" && speed_text(200) == "2x"
+    for _ in 0..9 { command(mut s, CMD_FASTER) }
+    assert s.speed == 200
+    for _ in 0..9 { command(mut s, CMD_SLOWER) }
+    assert s.speed == 25
+    command(mut s, CMD_LOUDER)
+    assert s.volume == 100
+    command(mut s, CMD_QUIETER)
+    assert s.volume == 90
+}
+
+test "choosing the same order again turns it round" {
+    let s = State.new()
+    command(mut s, CMD_SORT_DATE)
+    assert s.sort == SORT_DATE && !s.reverse
+    command(mut s, CMD_SORT_DATE)
+    assert s.reverse
+    command(mut s, CMD_SORT_NAME)
+    assert s.sort == SORT_NAME && !s.reverse
+    command(mut s, CMD_RATE + 4)
+    assert s.wants.rate == .Some(4)
+    command(mut s, CMD_FILTER + 3)
+    assert s.filter == 3
 }
 
 test "fit keeps aspect ratio" {

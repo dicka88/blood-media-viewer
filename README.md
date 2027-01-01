@@ -6,11 +6,15 @@ A small, fast photo, video and PDF viewer for macOS, written in [Blood](https://
 
 ## Features
 
-- **Folder browsing:** open a file or a folder (or drag it onto the window) and step through everything in it
-- **Formats:** JPEG, PNG, HEIC/HEIF, AVIF, JPEG XL, GIF (first frame), WebP, TIFF, BMP, JPEG 2000, PSD, ICO, TGA, EXR, camera RAW (DNG, CR2, CR3, NEF, ARW, RAF, ORF, RW2), PDF, MP4, MOV, M4V
+- **Folder browsing:** open a file or a folder (or drag it onto the window) and step through everything in it, with or without its subfolders. New, changed and deleted files show up by themselves, and each folder opens at the file you saw last
+- **Grid:** all files as thumbnails (G); click one to open it
+- **Sort and rate:** sort by name, date or size; give 1 to 5 stars, show only the files with enough stars, then move or copy all of those to a folder. Stars are saved as Finder tags (`★★★`), and a move can be undone
+- **Formats:** JPEG, PNG, HEIC/HEIF, AVIF, JPEG XL, GIF and WebP (animated too), TIFF, BMP, JPEG 2000, PSD, ICO, TGA, EXR, camera RAW (DNG, CR2, CR3, NEF, ARW, RAF, ORF, RW2), PDF, MP4, MOV, M4V
 - **Native look:** macOS toolbar, glass window background, thumbnail strip that can auto-hide (toolbar button or T; always auto-hides in full screen)
 - **Full screen:** double-click a picture to see only the picture; controls come back when the pointer moves
 - **Multiple windows:** Cmd+N puts a second window beside this one, to compare two pictures
+- **Zoom:** small pictures (up to 6 megapixels) keep sharp pixel edges when enlarged; transparent ones lie on a checkerboard
+- **Video:** repeat, speed from 0.25x to 2x, step by one frame, volume
 - **Trackpad:** pinch to zoom, swipe to change file, two fingers to pan
 - **Info panel:** dimensions, color, camera and lens data, GPS, video codecs, PDF properties
 - **File actions:** rotate, copy, move to Trash with undo, reveal in Finder, print, export, set as desktop picture, edit in Preview
@@ -27,7 +31,7 @@ A small, fast photo, video and PDF viewer for macOS, written in [Blood](https://
 
 Requires an **Apple silicon** Mac with macOS 15 or later. It has been tested on macOS 27 only.
 
-1. Download `Media-Viewer-0.4.2-macos-arm64.zip` from [Releases](../../releases/latest).
+1. Download `Media-Viewer-0.5.0-macos-arm64.zip` from [Releases](../../releases/latest).
 2. Unzip it and move **Media Viewer** to `/Applications`.
 3. The app is signed ad hoc and **not notarized**, so macOS blocks the first launch. Open **System Settings → Privacy & Security** and click **Open Anyway**, or remove the quarantine flag:
 
@@ -49,11 +53,17 @@ To make it the default viewer for a type: select a file in Finder, press **Cmd+I
 | Cmd + / Cmd - | Zoom in / out |
 | Cmd 0 / Cmd 9 | Actual size / fit |
 | Cmd L / Cmd R | Rotate (view only, the file is not changed) |
+| G / D | Grid / include subfolders |
+| 1 – 5, \` | Rate with stars (the same key again removes them) / no rating |
+| Option 1 – 5, 6, 0 | Show only files with at least that many stars, unrated, all |
+| Shift Cmd M / Shift Cmd C | Move / copy all shown files to a folder |
 | I / S / T | Info / slideshow / auto-hide thumbnails |
 | J K L, M | Video: back, play, forward, mute |
+| [ ] / , . / R | Video: slower, faster / previous, next frame / repeat |
+| Shift Up / Shift Down | Video: volume |
 | Cmd N | New window, side by side |
 | Cmd O / Cmd C / Shift Cmd R | Open / copy / reveal in Finder |
-| Cmd Delete / Cmd Z | Move to Trash / undo |
+| Cmd Delete / Cmd Z | Move to Trash / undo the last move or deletion |
 | Cmd P / Cmd E / Shift Cmd E | Print / edit in Preview / export |
 | ? | Show all shortcuts |
 
@@ -79,9 +89,11 @@ Run the checks with `blood check`, `blood test` and `blood lint`.
 | --- | --- |
 | `main.blood` | App loop and the bridge to the native code |
 | `state.blood` | State, commands and tests |
+| `library.blood` | Sorting, ratings, filters and the grid |
 | `view.blood` | UI, built with Blood's `pkg/ui` |
 | `gpu.blood` | Texture cache and prefetch |
 | `media.m` | Decoding with ImageIO, Core Image on Metal, PDFKit and AVFoundation |
+| `library.m` | Listing and watching the folder, Finder tags, moving files and undo |
 | `native.m` | Toolbar, menus, trackpad, file actions and window behaviour |
 
 Video frames and photos reach Metal through shared pixel buffers, without a CPU copy. While a video plays with nothing drawn over it, a system `AVPlayerLayer` shows it, so no frame is redrawn by the toolkit.
@@ -100,6 +112,6 @@ Approximate figures from an M1 Pro, measured during development on builds before
 
 - macOS on Apple silicon only
 - A viewer, not an editor: no annotation, cropping or PDF text selection
-- Subfolders are not scanned
+- At most 100,000 files are listed; changes on some network volumes are not noticed
 - SVG files are offered by "Open With" but are not supported
 - Some window and input behaviour relies on workarounds for gaps in the pre-alpha UI toolkit, which a new Blood version may break

@@ -1,0 +1,382 @@
+namespace viewer
+
+// The files of the folder on screen: their order, their ratings, which of them
+// are shown, and the grid they are shown in.
+
+/// One file as native code listed it. In a subfolder the name is a path.
+pub struct Item {
+    pub name: str
+    /// Milliseconds since 1970.
+    pub modified: u64
+    pub size: u64
+    pub stars: u32
+}
+
+pub const SORT_NAME: u32 = 0
+pub const SORT_DATE: u32 = 1
+pub const SORT_SIZE: u32 = 2
+
+/// Filters: 0 shows all, 1 to 5 at least that many stars.
+pub const FILTER_ALL: u32 = 0
+pub const FILTER_UNRATED: u32 = 6
+
+/// No such place in the list.
+pub const NOWHERE: u64 = std.u64.MAX
+
+fn number(text: str) -> u64 { try { std.num.parse_u64(text)? } catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 } }
+
+/// Reads what `vp_listing` wrote and keeps the files this app can show.
+pub fn parse_listing(text: str) -> Vec<Item> {
+    let items: Vec<Item> = []
+    let lines = std.text.split(text, "\u{1e}")
+    for i in 0..lines.len() {
+        let parts = std.text.split(lines[i], "\u{1f}")
+        if parts.len() == 4 && is_media(parts[0]) {
+            items.push(Item { name: parts[0].clone(), modified: number(parts[1]), size: number(parts[2]), stars: number(parts[3]).to_u32() })
+        }
+    }
+    items
+}
+
+/// Newest and largest come first; equal files go by name.
+fn item_order(a: Item, b: Item, sort: u32, reverse: bool) -> std.Ordering {
+    let x = if reverse { b } else { a }
+    let y = if reverse { a } else { b }
+    if sort == SORT_DATE && x.modified != y.modified { return y.modified.cmp(x.modified) }
+    if sort == SORT_SIZE && x.size != y.size { return y.size.cmp(x.size) }
+    name_order(x.name, y.name)
+}
+
+pub fn sort_items(mut items: Vec<Item>, sort: u32, reverse: bool) {
+    items.sort_by(|a: Item, b: Item| -> std.Ordering { item_order(a, b, sort, reverse) })
+}
+
+pub fn passes(filter: u32, stars: u32) -> bool {
+    if filter == FILTER_UNRATED { stars == 0 } else { stars >= filter }
+}
+
+pub fn star_text(stars: u32) -> str {
+    let text = ""
+    for _ in 0..stars { text.push("★") }
+    text
+}
+
+pub fn filter_text(filter: u32) -> str {
+    if filter == FILTER_ALL { return "" }
+    if filter == FILTER_UNRATED { return "Unrated" }
+    if filter == 5 { star_text(5) } else { "${star_text(filter)} and up" }
+}
+
+/// Stars of the file at `at` in the list on screen.
+pub fn stars_at(s: State, at: u64) -> u32 {
+    if at < s.which.len() { s.all[s.which[at]].stars } else { 0 }
+}
+
+/// Do two sorted listings have the same files, whatever their ratings?
+pub fn same_items(a: Vec<Item>, b: Vec<Item>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i].name != b[i].name || a[i].modified != b[i].modified || a[i].size != b[i].size { return false }
+    }
+    true
+}
+
+/// Takes in a listing that native code made in the background.
+pub fn listed(mut s: State, mut gpu: Gpu, move items: Vec<Item>) {
+    sort_items(mut items, s.sort, s.reverse)
+    if same_items(items, s.all) && s.want.is_empty() && s.filter == FILTER_ALL {
+        // Nothing on screen moves, so what is being decoded can go on.
+        s.all = move items
+        return
+    }
+    rearrange(mut s, mut gpu, move items, s.want.clone())
+    if s.grid { show_selected(mut s) }
+}
+
+/// Carries textures over to their files' new places and drops the others.
+fn move_textures(from: Map<u64, Tex>, to: Vec<u64>, mut gpu: Gpu) -> Map<u64, Tex> {
+    let kept: Map<u64, Tex> = Map.new()
+    for i in 0..from.len() {
+        let at = from.keys_view()[i]
+        if from.lookup(at) is .Some(t) {
+            if at < to.len() && to[at] != NOWHERE { kept.insert(to[at], t) } else { drop_tex(t, mut gpu) }
+        }
+    }
+    kept
+}
+
+/// Puts a new listing, order or filter on screen. The file called `want`, else
+/// the one selected now, stays selected, and what is decoded is kept.
+pub fn rearrange(mut s: State, mut gpu: Gpu, move items: Vec<Item>, want: str) {
+    sort_items(mut items, s.sort, s.reverse)
+    let names: Vec<str> = []
+    let which: Vec<u64> = []
+    let places: Map<str, u64> = Map.new()
+    for i in 0..items.len() {
+        if passes(s.filter, items[i].stars) {
+            places.insert(items[i].name.clone(), names.len())
+            names.push(items[i].name.clone())
+            which.push(i)
+        }
+    }
+    let to: Vec<u64> = []
+    for i in 0..s.which.len() {
+        let old = s.all[s.which[i]]
+        let at = NOWHERE
+        if places.lookup(old.name) is .Some(place) {
+            let now = items[which[place]]
+            // A changed file is decoded again, but a video goes on playing.
+            if (now.modified == old.modified && now.size == old.size) || (i == gpu.shown && s.is_video) { at = place }
+        }
+        to.push(at)
+    }
+    let current = if s.selected < s.names.len() { s.names[s.selected].clone() } else { "" }
+    let selected = if names.len() == 0 { 0 } else { std.num.min(s.selected, names.len() - 1) }
+    if places.lookup(current) is .Some(place) { selected = place }
+    if places.lookup(want) is .Some(place) { selected = place }
+    let main_lost = false
+    for i in 0..s.photos.len() {
+        let at = s.photos.keys_view()[i]
+        if s.photos.lookup(at) is .Some(t) {
+            if t.id() == s.main && (at >= to.len() || to[at] == NOWHERE) { main_lost = true }
+        }
+    }
+    let thumbs = move_textures(s.thumbs, to, mut gpu)
+    let photos = move_textures(s.photos, to, mut gpu)
+    s.thumbs = move thumbs
+    s.photos = move photos
+    if main_lost || names.len() == 0 { s.main = ui.ImageId.none() }
+    gpu.shown = if gpu.shown < to.len() { to[gpu.shown] } else { NOWHERE }
+    gpu.full_at = if gpu.full_at < to.len() { to[gpu.full_at] } else { NOWHERE }
+    if gpu.full_at == NOWHERE { drop_full(mut gpu) }
+    // Decodes still running were numbered for the old list.
+    gpu.generation = (gpu.generation + 1) % GENERATIONS
+    gpu.pending = Set.new()
+    let moved = selected >= names.len() || names[selected] != current
+    s.all = move items
+    s.which = move which
+    s.names = move names
+    s.selected = selected
+    if moved { reset_view(mut s) }
+    if places.contains(s.want) { s.want = "" }
+    // Come back to the same file when a filter that hides everything is lifted.
+    if places.len() == 0 && !current.is_empty() { s.want = current.clone() }
+    if s.names.len() == 0 { s.grid = false }
+    keep_grid(mut s)
+}
+
+const GRID_PAD: f32 = 12.0
+const GRID_GAP: f32 = 8.0
+const GRID_CELL: f32 = 150.0
+
+/// Columns of the grid, and the side of a cell in whole screen pixels.
+@derive(Copy)
+pub struct GridFit { pub cols: u64, pub side: u32 }
+
+pub fn grid_fit(width: f32, scale: f32) -> GridFit {
+    let room = width - GRID_PAD * 2.0 + GRID_GAP
+    let cols = std.num.max((room / (GRID_CELL + GRID_GAP)).to_u64(), 1)
+    GridFit { cols, side: std.num.max(((room / cols.to_f32() - GRID_GAP) * scale).to_u32(), 16) }
+}
+
+/// Distance from one row of the grid to the next, in points.
+pub fn grid_pitch(s: State) -> f32 { grid_fit(s.win_w, s.scale).side.to_f32() / s.scale + GRID_GAP }
+
+fn grid_room(s: State) -> f32 { s.win_h - TOOLBAR_H }
+
+fn grid_rows(s: State) -> u64 {
+    let cols = grid_fit(s.win_w, s.scale).cols
+    (s.names.len() + cols - 1) / cols
+}
+
+/// Keeps the scroll position within the grid.
+pub fn keep_grid(mut s: State) {
+    let most = grid_rows(s).to_f32() * grid_pitch(s) - GRID_GAP + GRID_PAD * 2.0 - grid_room(s)
+    s.grid_y = std.num.clamp(s.grid_y, 0.0, std.num.max(most, 0.0))
+}
+
+/// Rows in sight, from the first to the one after the last.
+pub fn grid_range(s: State) -> (u64, u64) {
+    let pitch = grid_pitch(s)
+    let first = (std.num.max(s.grid_y - GRID_PAD, 0.0) / pitch).to_u64()
+    let end = ((s.grid_y + grid_room(s)) / pitch).to_u64() + 1
+    (first, std.num.min(end, grid_rows(s)))
+}
+
+/// Scrolls just far enough to show the selected file.
+pub fn show_selected(mut s: State) {
+    let pitch = grid_pitch(s)
+    let top = (s.selected / grid_fit(s.win_w, s.scale).cols).to_f32() * pitch
+    if top < s.grid_y { s.grid_y = top }
+    let low = top + pitch - GRID_GAP + GRID_PAD * 2.0 - grid_room(s)
+    if low > s.grid_y { s.grid_y = low }
+    keep_grid(mut s)
+}
+
+/// The file under a point measured from the top left of the window.
+pub fn grid_at(s: State, x: f32, y: f32) -> Option<u64> {
+    let fit = grid_fit(s.win_w, s.scale)
+    let pitch = grid_pitch(s)
+    let gx = x - GRID_PAD
+    let gy = y - TOOLBAR_H + s.grid_y - GRID_PAD
+    if y < TOOLBAR_H || gx < 0.0 || gy < 0.0 { return .None }
+    let col = (gx / pitch).to_u64()
+    let at = (gy / pitch).to_u64() * fit.cols + col
+    if col < fit.cols && at < s.names.len() { .Some(at) } else { .None }
+}
+
+fn open_grid(mut s: State) {
+    if s.names.len() == 0 { return }
+    if s.immersive { leave_immersive(mut s) }
+    if s.is_video && s.playing { s.wants.play = true }
+    s.help_open = false
+    s.grid = true
+    show_selected(mut s)
+}
+
+/// Commands that mean something else, or nothing, while the grid is open.
+/// Returns false for the ones that work as usual.
+fn grid_command(mut s: State, cmd: u32) -> bool {
+    let cols = grid_fit(s.win_w, s.scale).cols
+    let last = s.names.len() - 1
+    match cmd {
+        CMD_PREV => if s.selected > 0 { select(mut s, s.selected - 1) }
+        CMD_NEXT => if s.selected < last { select(mut s, s.selected + 1) }
+        CMD_UP => if s.selected >= cols { select(mut s, s.selected - cols) }
+        CMD_DOWN => if s.selected + cols <= last {
+            select(mut s, s.selected + cols)
+        } else if s.selected / cols < last / cols {
+            select(mut s, last)
+        }
+        CMD_FIRST => select(mut s, 0)
+        CMD_LAST => select(mut s, last)
+        CMD_GRID | CMD_ESCAPE | CMD_SPACE | CMD_IMMERSE => {
+            s.grid = false
+            return true
+        }
+        CMD_SLIDESHOW => {
+            s.grid = false
+            return false
+        }
+        CMD_ZOOM_IN | CMD_ZOOM_OUT | CMD_ACTUAL | CMD_FIT | CMD_ROTATE_LEFT | CMD_ROTATE_RIGHT | CMD_INFO | CMD_THUMBS
+            | CMD_PLAY | CMD_PLAY_FULL | CMD_SEEK_BACK | CMD_SEEK_FORWARD | CMD_STEP_BACK | CMD_STEP_FORWARD => return true
+        _ => return false
+    }
+    show_selected(mut s)
+    true
+}
+
+priv fn sample(names: [str]) -> Vec<Item> {
+    let items: Vec<Item> = []
+    for i in 0..names.len() { items.push(Item { name: names[i].clone(), modified: 1000 + i, size: 100 - i, stars: (i % 6).to_u32() }) }
+    items
+}
+
+test "a listing is read and keeps only media" {
+    let items = parse_listing("b 2.jpg\u{1f}1700\u{1f}55\u{1f}3\u{1e}notes.txt\u{1f}1\u{1f}1\u{1f}0\u{1e}sub/a.pdf\u{1f}9\u{1f}8\u{1f}0\u{1e}")
+    assert items.len() == 2
+    assert items[0].name == "b 2.jpg" && items[0].modified == 1700 && items[0].size == 55 && items[0].stars == 3
+    assert items[1].name == "sub/a.pdf"
+}
+
+test "files sort by name, date and size, and in reverse" {
+    let items = sample(["b.jpg", "a10.jpg", "a9.jpg"])
+    sort_items(mut items, SORT_NAME, false)
+    assert items[0].name == "a9.jpg" && items[2].name == "b.jpg"
+    sort_items(mut items, SORT_DATE, false)
+    assert items[0].name == "a9.jpg" && items[2].name == "b.jpg"
+    sort_items(mut items, SORT_SIZE, false)
+    assert items[0].name == "b.jpg"
+    sort_items(mut items, SORT_SIZE, true)
+    assert items[0].name == "a9.jpg"
+}
+
+test "the selection follows its file through new files, sorting and filters" {
+    let s = State.new()
+    let gpu = Gpu.new()
+    rearrange(mut s, mut gpu, sample(["a.jpg", "c.jpg", "d.jpg"]), "c.jpg")
+    assert s.selected == 1
+    gpu.shown = 1
+    s.photos.insert(1, Tex { slot: 5, w: 1, h: 1 })
+    s.thumbs.insert(0, Tex { slot: 6, w: 1, h: 1 })
+    let more = sample(["a.jpg", "c.jpg", "d.jpg"])
+    more.push(Item { name: "b.jpg", modified: 1, size: 1, stars: 0 })
+    rearrange(mut s, mut gpu, move more, "")
+    assert s.names.len() == 4 && s.names[s.selected] == "c.jpg" && gpu.shown == 2
+    assert s.photos.contains(2) && !s.photos.contains(1) && s.thumbs.contains(0)
+    // c.jpg has one star, d.jpg two.
+    s.filter = 2
+    rearrange(mut s, mut gpu, s.all.clone(), "")
+    assert s.names.len() == 1 && s.names[0] == "d.jpg" && s.selected == 0 && gpu.shown == NOWHERE
+    assert stars_at(s, 0) == 2 && s.all.len() == 4
+    assert gpu.retired.len() == 2
+    s.filter = FILTER_UNRATED
+    rearrange(mut s, mut gpu, s.all.clone(), "")
+    assert s.names.len() == 2
+    s.selected = 1
+    let current = s.names[1].clone()
+    s.filter = 5
+    rearrange(mut s, mut gpu, s.all.clone(), s.want.clone())
+    assert s.names.len() == 0 && s.want == current
+    s.filter = FILTER_ALL
+    rearrange(mut s, mut gpu, s.all.clone(), s.want.clone())
+    assert s.names[s.selected] == current && s.want.is_empty()
+}
+
+test "ratings that arrive later leave everything in place" {
+    let s = State.new()
+    let gpu = Gpu.new()
+    rearrange(mut s, mut gpu, sample(["a.jpg", "b.jpg"]), "")
+    let before = gpu.generation
+    let rated = sample(["a.jpg", "b.jpg"])
+    rated[0].stars = 5
+    listed(mut s, mut gpu, rated.clone())
+    assert stars_at(s, 0) == 5 && gpu.generation == before
+    s.want = "b.jpg"
+    listed(mut s, mut gpu, move rated)
+    assert s.selected == 1
+}
+
+test "a file that changed on disk is decoded again" {
+    let s = State.new()
+    let gpu = Gpu.new()
+    rearrange(mut s, mut gpu, sample(["a.jpg", "b.jpg"]), "")
+    gpu.shown = 0
+    let changed = sample(["a.jpg", "b.jpg"])
+    assert same_items(s.all, changed)
+    changed[0].modified = 5
+    assert !same_items(s.all, changed)
+    rearrange(mut s, mut gpu, changed.clone(), "")
+    assert s.selected == 0 && gpu.shown == NOWHERE
+    // A video that is still being written keeps playing.
+    gpu.shown = 0
+    s.is_video = true
+    changed[0].size = 7
+    rearrange(mut s, mut gpu, move changed, "")
+    assert gpu.shown == 0
+}
+
+test "the grid moves by rows and scrolls with the selection" {
+    let s = State.new()
+    let gpu = Gpu.new()
+    s.win_w = 1000.0
+    s.win_h = 652.0
+    let items: Vec<Item> = []
+    for i in 0..100u64 { items.push(Item { name: "$i.jpg", modified: 0, size: 0, stars: 0 }) }
+    rearrange(mut s, mut gpu, move items, "")
+    command(mut s, CMD_GRID)
+    assert s.grid && grid_fit(1000.0, 2.0).cols == 6
+    command(mut s, CMD_DOWN)
+    command(mut s, CMD_NEXT)
+    assert s.selected == 7 && s.grid_y == 0.0
+    command(mut s, CMD_LAST)
+    let (first, end) = grid_range(s)
+    assert s.selected == 99 && end == 17 && first > 11
+    command(mut s, CMD_DOWN)
+    assert s.selected == 99
+    gesture(mut s, EV_SCROLL, 0.0, 100000.0)
+    assert s.grid_y == 0.0
+    assert grid_at(s, 20.0, 70.0) == .Some(0) && grid_at(s, 200.0, 70.0) == .Some(1) && grid_at(s, 20.0, 20.0) == .None
+    command(mut s, CMD_SPACE)
+    assert !s.grid && s.selected == 99
+}
