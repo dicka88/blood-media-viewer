@@ -144,6 +144,7 @@ fn help_card(mut v: ui.View<Msg>) {
         shortcut_line(mut v, "h", "J K L, M", "Video: back, play, forward, mute")
         shortcut_line(mut v, "i", "I, S, F, T, Esc", "Info, slideshow, full screen, thumbnails, back")
         shortcut_line(mut v, "o", "Cmd P, Cmd E, Shift Cmd E", "Print, edit in Preview, export")
+        shortcut_line(mut v, "p", "Cmd N", "New window, side by side")
         v.text("h2", "Trackpad and mouse", head)
         shortcut_line(mut v, "j", "Swipe left / right", "Previous / next")
         shortcut_line(mut v, "k", "Pinch, Cmd + scroll", "Zoom")

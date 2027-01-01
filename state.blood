@@ -54,6 +54,7 @@ pub const CMD_HIDDEN: u32 = 31
 pub const CMD_IMMERSE: u32 = 32
 pub const CMD_THUMBS: u32 = 33
 pub const CMD_PLAY_FULL: u32 = 34
+pub const CMD_NEW_WINDOW: u32 = 35
 pub const EV_PINCH: u32 = 40
 pub const EV_SMART_ZOOM: u32 = 41
 pub const EV_PAN: u32 = 42
@@ -122,6 +123,8 @@ pub struct State {
     pub pointer_low: bool
     /// The thumbnails show only while the pointer is near the bottom.
     pub autohide: bool
+    /// The system's full screen, where the thumbnails always auto-hide.
+    pub fullscreen: bool
     /// How many thumbnails fit across the window.
     pub strip: u64
     pub help_open: bool
@@ -140,7 +143,7 @@ pub fn State.new() -> State {
         folder: "", names: [], selected: 0, thumbs: Map.new(), photos: Map.new(),
         main: ui.ImageId.none(), main_w: 0, main_h: 0, source_w: 0, source_h: 0, is_video: false,
         stage_x: 0.0, stage_y: 52.0, video_native: false, stage_w: 1076.0, stage_h: 560.0, box_w: 2304, box_h: 1536, zoom: 1.0, pan_x: 0.5, pan_y: 0.5, smooth_zoom: true,
-        turns: 0, page: 0, pages: 0, shown_count: 0, details: "", info_open: false, immersive: false, pointer_active: false, pointer_low: false, autohide: false, strip: 15, help_open: false, slideshow: false,
+        turns: 0, page: 0, pages: 0, shown_count: 0, details: "", info_open: false, immersive: false, pointer_active: false, pointer_low: false, autohide: false, fullscreen: false, strip: 15, help_open: false, slideshow: false,
         pos_ms: 0, dur_ms: 0, playing: false, muted: false, toast: "", toast_id: 0, wants: Wants {},
     }
 }
@@ -190,7 +193,7 @@ pub fn bars_shown(s: State) -> bool { !s.immersive || s.pointer_active }
 pub fn thumbs_shown(s: State) -> bool {
     if s.names.len() == 0 { return false }
     if s.immersive { return s.pointer_active }
-    !s.autohide || s.pointer_low
+    !(s.autohide || s.fullscreen) || s.pointer_low
 }
 
 fn immerse(mut s: State) {
@@ -326,7 +329,7 @@ pub fn command(mut s: State, cmd: u32) {
             if !s.playing { s.wants.play = true }
             immerse(mut s)
         }
-        CMD_COPY | CMD_PRINT | CMD_EXPORT | CMD_EDIT | CMD_WALLPAPER => s.wants.native = cmd
+        CMD_COPY | CMD_PRINT | CMD_EXPORT | CMD_EDIT | CMD_WALLPAPER | CMD_NEW_WINDOW => s.wants.native = cmd
         CMD_REVEAL => s.wants.reveal = true
         CMD_TRASH => s.wants.trash = true
         CMD_UNDO => s.wants.undo = true
@@ -364,9 +367,12 @@ pub fn gesture(mut s: State, kind: u32, x: f32, y: f32) {
             s.pointer_low = y > 0.5
         }
         // Full screen left by the system's own controls also shows the bars again.
-        EV_FULLSCREEN => if x < 0.5 && s.immersive {
-            s.immersive = false
-            s.slideshow = false
+        EV_FULLSCREEN => {
+            s.fullscreen = x > 0.5
+            if !s.fullscreen && s.immersive {
+                s.immersive = false
+                s.slideshow = false
+            }
         }
         _ => command(mut s, kind)
     }
@@ -428,6 +434,18 @@ test "auto-hidden thumbnails wait for the pointer at the bottom" {
     command(mut s, CMD_THUMBS)
     assert !thumbs_shown(s)
     gesture(mut s, EV_CHROME, 1.0, 1.0)
+    assert thumbs_shown(s)
+}
+
+test "system full screen auto-hides the thumbnails" {
+    let s = State.new()
+    s.names = ["a.jpg"]
+    gesture(mut s, EV_FULLSCREEN, 1.0, 0.0)
+    assert !thumbs_shown(s) && bars_shown(s)
+    gesture(mut s, EV_CHROME, 1.0, 1.0)
+    assert thumbs_shown(s)
+    gesture(mut s, EV_CHROME, 0.0, 0.0)
+    gesture(mut s, EV_FULLSCREEN, 0.0, 0.0)
     assert thumbs_shown(s)
 }
 

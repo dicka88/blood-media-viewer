@@ -18,7 +18,7 @@ enum {
     CmdFit, CmdRotateLeft, CmdRotateRight, CmdInfo, CmdSlideshow, CmdCopy, CmdReveal,
     CmdTrash, CmdUndo, CmdPlay, CmdMute, CmdHelp, CmdEscape, CmdUp, CmdDown, CmdSpace,
     CmdSeekBack, CmdSeekForward, CmdPrint, CmdExport, CmdEdit, CmdWallpaper, CmdHidden,
-    CmdImmerse, CmdThumbs, CmdPlayFull,
+    CmdImmerse, CmdThumbs, CmdPlayFull, CmdNewWindow,
     // Gestures carry x and y.
     EvPinch = 40, EvSmartZoom, EvPan, EvWheelZoom, EvOpenPath, EvResize, EvChrome, EvFullscreen,
 };
@@ -43,7 +43,7 @@ static NSRect g_unzoomed;
 static NSTimer *g_animation;
 static NSToolbar *g_toolbar;
 static uint32_t g_flags;
-enum { FlagHas = 1, FlagSlideshow = 2, FlagInfo = 4, FlagImmersive = 8, FlagBars = 16 };
+enum { FlagHas = 1, FlagSlideshow = 2, FlagInfo = 4, FlagImmersive = 8, FlagBars = 16, FlagAutohide = 32 };
 
 // The toolkit's own backdrop call (its GlassKnobs): real system glass behind the window.
 typedef struct { float glass, frost, tint, radius; uint32_t rgb, style, appearance; } VpGlass;
@@ -113,6 +113,10 @@ static BOOL vp_started_in_background(void) {
 @interface VpMenuTarget : NSObject
 @end
 @implementation VpMenuTarget
+- (BOOL)validateMenuItem:(NSMenuItem *)item {
+    if (item.tag == CmdThumbs) item.state = g_flags & FlagAutohide ? NSControlStateValueOn : NSControlStateValueOff;
+    return YES;
+}
 - (void)run:(NSMenuItem *)item { vp_push((uint32_t)item.tag, 0, 0, nil); }
 - (void)fullscreen:(id)sender { [g_window toggleFullScreen:nil]; }
 - (void)close:(id)sender { [g_window performClose:nil]; }
@@ -194,6 +198,7 @@ static void vp_fill_view_menu(NSMenu *m) {
 
 static void vp_fill_file_menu(NSMenu *m) {
     NSEventModifierFlags cmd = NSEventModifierFlagCommand;
+    vp_item(m, @"New Window", CmdNewWindow, @"n", cmd);
     vp_item(m, @"Open…", CmdOpen, @"o", cmd);
     NSMenuItem *close = [m addItemWithTitle:@"Close Window" action:@selector(close:) keyEquivalent:@"w"];
     close.target = g_target;
@@ -219,6 +224,7 @@ static const VpTool g_tools[] = {
     {@"copy", @"doc.on.doc", @"Copy", CmdCopy},
     {@"trash", @"trash", @"Move to Trash", CmdTrash},
     {@"reveal", @"magnifyingglass.circle", @"Reveal in Finder", CmdReveal},
+    {@"thumbs", @"rectangle.bottomthird.inset.filled", @"Auto-hide Thumbnails", CmdThumbs},
     {@"info", @"info.circle", @"Info", CmdInfo},
     {@"help", @"keyboard", @"Keyboard Shortcuts", CmdHelp},
 };
@@ -229,7 +235,7 @@ static const VpTool g_tools[] = {
 @implementation VpToolbar
 - (NSArray *)toolbarDefaultItemIdentifiers:(NSToolbar *)bar {
     return @[ @"open", NSToolbarFlexibleSpaceItemIdentifier, @"rotate", @"zout", @"zin", NSToolbarSpaceItemIdentifier,
-              @"slides", @"copy", @"trash", @"reveal", NSToolbarSpaceItemIdentifier, @"info", @"help" ];
+              @"slides", @"copy", @"trash", @"reveal", NSToolbarSpaceItemIdentifier, @"thumbs", @"info", @"help" ];
 }
 - (NSArray *)toolbarAllowedItemIdentifiers:(NSToolbar *)bar { return [self toolbarDefaultItemIdentifiers:bar]; }
 - (NSToolbarItem *)toolbar:(NSToolbar *)bar itemForItemIdentifier:(NSString *)name
@@ -261,6 +267,7 @@ static void vp_sync_toolbar(void) {
         NSString *symbol = nil;
         if (c == CmdSlideshow) symbol = g_flags & FlagSlideshow ? @"pause.rectangle" : @"play.rectangle";
         if (c == CmdInfo) symbol = g_flags & FlagInfo ? @"info.circle.fill" : @"info.circle";
+        if (c == CmdThumbs) symbol = g_flags & FlagAutohide ? @"rectangle" : @"rectangle.bottomthird.inset.filled";
         if (symbol) item.image = [NSImage imageWithSystemSymbolName:symbol accessibilityDescription:item.label];
     }
     g_toolbar.visible = !(g_flags & FlagImmersive) || (g_flags & FlagBars);
@@ -399,6 +406,7 @@ static uint32_t vp_key_command(NSEvent *e) {
         case 51: case 117: return cmd ? CmdTrash : CmdPrev;
     }
     if (cmd) {
+        if (c == 'n') return CmdNewWindow;
         if (c == 'o') return CmdOpen;
         if (c == 'c') return CmdCopy;
         if (c == 'p') return CmdPrint;
@@ -544,10 +552,38 @@ static void vp_pointer_idle(void) {
     if (g_immersive) [NSCursor setHiddenUntilMouseMoves:YES];
 }
 
-// Closing hides the app, as Preview keeps running, so the next file opens at once.
+// Each window is its own instance of the app, with its own player and zoom.
+// The two take one half of the screen each, ready to compare.
+static int32_t vp_new_window(NSString *path) {
+    NSURL *bundle = NSBundle.mainBundle.bundleURL;
+    if (![bundle.pathExtension isEqualToString:@"app"]) return -1;
+    NSRect screen = (g_window.screen ?: NSScreen.mainScreen).visibleFrame;
+    NSRect left = screen, right = screen;
+    left.size.width = right.size.width = floor(screen.size.width / 2);
+    right.origin.x += left.size.width;
+    // This window keeps the side it is already on.
+    BOOL on_right = NSMidX(g_window.frame) > NSMidX(screen) + 1;
+    if (!(g_window.styleMask & NSWindowStyleMaskFullScreen)) vp_animate_frame(on_right ? right : left);
+    NSWorkspaceOpenConfiguration *config = [NSWorkspaceOpenConfiguration configuration];
+    config.createsNewApplicationInstance = YES;
+    NSMutableDictionary *env = [NSMutableDictionary dictionary];
+    env[@"VP_FRAME"] = NSStringFromRect(on_right ? left : right);
+    if (path.length) env[@"VP_OPEN"] = path;
+    config.environment = env;
+    [NSWorkspace.sharedWorkspace openApplicationAtURL:bundle configuration:config completionHandler:nil];
+    return 0;
+}
+
+// Closing the last window hides the app, as Preview keeps running, so the next
+// file opens at once. Any other window quits its instance.
 static BOOL vp_window_should_close(id self, SEL cmd, NSWindow *window) {
     vp_push(CmdHidden, 0, 0, nil);
-    [NSApp hide:nil];
+    NSString *bundle = NSBundle.mainBundle.bundleIdentifier;
+    if (bundle && [NSRunningApplication runningApplicationsWithBundleIdentifier:bundle].count > 1) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [NSApp terminate:nil]; });
+    } else {
+        [NSApp hide:nil];
+    }
     return NO;
 }
 
@@ -675,7 +711,13 @@ void vp_app_start(uint64_t host) {
         }
     }
     // Come back at the size and place the window was left.
-    [g_window setFrameAutosaveName:@"viewer"];
+    // A window made by "New Window" takes the place it was given instead.
+    NSString *frame = NSProcessInfo.processInfo.environment[@"VP_FRAME"];
+    if (frame) {
+        [g_window setFrame:NSRectFromString(frame) display:YES];
+    } else {
+        [g_window setFrameAutosaveName:@"viewer"];
+    }
     Class delegate = [g_window.delegate class];
     class_replaceMethod(delegate, @selector(windowShouldClose:), (IMP)vp_window_should_close, "c@:@");
     [NSNotificationCenter.defaultCenter addObserverForName:NSWindowDidEnterFullScreenNotification object:g_window
@@ -843,6 +885,10 @@ static void vp_export(NSURL *url, uint32_t turns) {
 }
 
 int32_t vp_action(uint32_t cmd, const uint8_t *path, size_t path_len, uint32_t turns) {
+    // Without a file on screen the path is empty.
+    if (cmd == CmdNewWindow) {
+        return vp_new_window([[NSString alloc] initWithBytes:path length:path_len encoding:NSUTF8StringEncoding]);
+    }
     NSURL *url = vp_file(path, path_len);
     if (!url) return -1;
     BOOL image = [vp_type(url) conformsToType:UTTypeImage];

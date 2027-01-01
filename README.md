@@ -8,8 +8,9 @@ A small, fast photo, video and PDF viewer for macOS, written in [Blood](https://
 
 - **Folder browsing:** open a file or a folder (or drag it onto the window) and step through everything in it
 - **Formats:** JPEG, PNG, HEIC/HEIF, GIF (first frame), WebP, TIFF, BMP, camera RAW (DNG, CR2, CR3, NEF, ARW, RAF, ORF, RW2), PDF, MP4, MOV, M4V
-- **Native look:** macOS toolbar, glass window background, thumbnail strip that can auto-hide
+- **Native look:** macOS toolbar, glass window background, thumbnail strip that can auto-hide (toolbar button or T; always auto-hides in full screen)
 - **Full screen:** double-click a picture to see only the picture; controls come back when the pointer moves
+- **Multiple windows:** Cmd+N puts a second window beside this one, to compare two pictures
 - **Trackpad:** pinch to zoom, swipe to change file, two fingers to pan
 - **Info panel:** dimensions, color, camera and lens data, GPS, video codecs, PDF properties
 - **File actions:** rotate, copy, move to Trash with undo, reveal in Finder, print, export, set as desktop picture, edit in Preview
@@ -50,12 +51,13 @@ To make it the default viewer for a type: select a file in Finder, press **Cmd+I
 | Cmd L / Cmd R | Rotate (view only, the file is not changed) |
 | I / S / T | Info / slideshow / auto-hide thumbnails |
 | J K L, M | Video: back, play, forward, mute |
+| Cmd N | New window, side by side |
 | Cmd O / Cmd C / Shift Cmd R | Open / copy / reveal in Finder |
 | Cmd Delete / Cmd Z | Move to Trash / undo |
 | Cmd P / Cmd E / Shift Cmd E | Print / edit in Preview / export |
 | ? | Show all shortcuts |
 
-Cmd+W hides the app, so the next file opens fast. Cmd+Q quits.
+Cmd+W closes a window; on the last one it hides the app, so the next file opens fast. Cmd+Q quits the window in front. Each window is a separate instance of the app, with its own Dock icon and memory use.
 
 ## Build from source
 

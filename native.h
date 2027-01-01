@@ -12,7 +12,7 @@ void vp_app_state(uint32_t zoomed, const uint8_t *title, size_t title_len, const
 void vp_fullscreen(uint32_t on);
 uint32_t vp_window_width(void);
 uint32_t vp_resizing(void);
-// Copy, print, export, edit and wallpaper for the file on screen; 0 on success.
+// Copy, print, export, edit, wallpaper and new window for the file on screen; 0 on success.
 int32_t vp_action(uint32_t cmd, const uint8_t *path, size_t path_len, uint32_t turns);
 // Camera details of a file as "LABEL\tvalue\n" lines.
 void vp_details(const uint8_t *path, size_t path_len, uint8_t *out, size_t out_cap, uint64_t *out_len);

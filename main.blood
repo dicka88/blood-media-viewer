@@ -166,7 +166,8 @@ fn perform(mut s: State, mut gpu: Gpu) needs { std.sys.Env, std.sys.Fs, std.sys.
     if s.wants.native != 0 {
         let cmd = s.wants.native
         s.wants.native = 0
-        if has_item {
+        // A new window needs no file: it then starts on the last folder.
+        if has_item || cmd == CMD_NEW_WINDOW {
             if AppSys.action(cmd, path, s.turns) != 0 {
                 say(mut s, "Not available for this file")
             } else if cmd == CMD_COPY {
@@ -255,7 +256,10 @@ fn run() -> u8 needs { std.sys.Host, ui.WindowHost, ui.MacUnsafeHost, ui.desktop
     let gpu = Gpu.new()
     state.autohide = read_saved("${settings_dir("MediaViewer")}/thumbnails") == "autohide"
     // "--background" is how the login item starts the app; it is not a folder.
-    if args.len() > 0 && !args[0].starts_with("--") {
+    // "VP_OPEN" is the file "New Window" hands to the window it starts.
+    if std.sys.Env.var("VP_OPEN") is .Some(path) {
+        open_path(mut state, mut gpu, path)
+    } else if args.len() > 0 && !args[0].starts_with("--") {
         open_folder(mut state, args[0], "")
     } else {
         let last = load_last_folder()
@@ -265,7 +269,7 @@ fn run() -> u8 needs { std.sys.Host, ui.WindowHost, ui.MacUnsafeHost, ui.desktop
     let spec = ui.app.WindowSpec {
         kind: .Standard {
             initial_size: ui.Size { w: 1180.0, h: 800.0 },
-            min: .Some(ui.Size { w: 760.0, h: 520.0 }),
+            min: .Some(ui.Size { w: 640.0, h: 520.0 }),
             toolbar: .Unified {},
         },
         capacity: 768,
@@ -422,7 +426,7 @@ fn run() -> u8 needs { std.sys.Host, ui.WindowHost, ui.MacUnsafeHost, ui.desktop
 
             if state.is_video {
                 let clear = state.playing && !zoomed(state) && !state.help_open && state.toast.is_empty()
-                    && !(state.immersive && state.pointer_active) && !(state.autohide && state.pointer_low)
+                    && !(state.immersive && state.pointer_active) && !((state.autohide || state.fullscreen) && state.pointer_low)
                 state.video_native = MediaSys.video_surface(state.stage_x, state.stage_y, state.stage_w, state.stage_h, if clear { 1 } else { 0 }) != 0
                 let w: u32 = 0
                 let h: u32 = 0
@@ -471,6 +475,7 @@ fn run() -> u8 needs { std.sys.Host, ui.WindowHost, ui.MacUnsafeHost, ui.desktop
             if state.info_open { now_flags += 4 }
             if state.immersive { now_flags += 8 }
             if bars_shown(state) { now_flags += 16 }
+            if state.autohide { now_flags += 32 }
             let now_subtitle = window_subtitle(state)
             if name != title || now_subtitle != subtitle || zoomed(state) != zoom_flag || above != top || below != bottom || beside != right || now_flags != flags {
                 title = name.clone()
