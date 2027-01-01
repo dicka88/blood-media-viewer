@@ -9,7 +9,10 @@ A small, fast photo, video and PDF viewer for macOS, written in [Blood](https://
 - **Folder browsing:** open a file or a folder (or drag it onto the window) and step through everything in it, with or without its subfolders. New, changed and deleted files show up by themselves, and each folder opens at the file you saw last
 - **Grid:** all files as thumbnails (G); click one to open it
 - **Sort and rate:** sort by name, date or size; give 1 to 5 stars, show only the files with enough stars, then move or copy all of those to a folder. Stars are saved as Finder tags (`★★★`), and a move can be undone
-- **Formats:** JPEG, PNG, HEIC/HEIF, AVIF, JPEG XL, GIF and WebP (animated too), TIFF, BMP, JPEG 2000, PSD, ICO, TGA, EXR, camera RAW (DNG, CR2, CR3, NEF, ARW, RAF, ORF, RW2), PDF, MP4, MOV, M4V
+- **Pictures:** JPEG, PNG, HEIC/HEIF, AVIF, JPEG XL, GIF, WebP and APNG (animated too), SVG, TIFF, BMP, JPEG 2000, PSD, AI, ICO, ICNS, TGA, EXR, HDR, DDS, KTX, DICOM, FITS, DPX, PCX, QOI, PNM and others, and the camera RAW formats macOS knows (DNG, CR2, CR3, NEF, ARW, RAF, ORF, RW2 and more)
+- **Videos:** MP4, MOV, M4V, MKV, WebM, AVI, WMV, FLV, MPEG, VOB, TS, MTS/M2TS, 3GP, OGV, DV, MXF and others, with codecs such as H.264, HEVC, AV1, VP8, VP9, MPEG-1/2/4, WMV, ProRes, DNxHD, AAC, AC-3, Opus, Vorbis and FLAC. What macOS can not open is decoded by a built-in copy of FFmpeg
+- **Documents:** PDF
+- **Colour:** pictures and videos keep their Display P3 colours on a display that can show them
 - **Native look:** macOS toolbar, glass window background, thumbnail strip that can auto-hide (toolbar button or T; always auto-hides in full screen)
 - **Full screen:** double-click a picture to see only the picture; controls come back when the pointer moves
 - **Multiple windows:** Cmd+N puts a second window beside this one, to compare two pictures
@@ -31,7 +34,7 @@ A small, fast photo, video and PDF viewer for macOS, written in [Blood](https://
 
 Requires an **Apple silicon** Mac with macOS 15 or later. It has been tested on macOS 27 only.
 
-1. Download `Media-Viewer-0.5.0-macos-arm64.zip` from [Releases](../../releases/latest).
+1. Download `Media-Viewer-0.6.0-macos-arm64.zip` from [Releases](../../releases/latest).
 2. Unzip it and move **Media Viewer** to `/Applications`.
 3. The app is signed ad hoc and **not notarized**, so macOS blocks the first launch. Open **System Settings → Privacy & Security** and click **Open Anyway**, or remove the quarantine flag:
 
@@ -71,15 +74,17 @@ Cmd+W closes a window; on the last one it hides the app, so the next file opens 
 
 ## Build from source
 
-You need Xcode (or the Command Line Tools) and the Blood **0.0.28** toolchain. Blood is pre-alpha, so other versions may not compile this code.
+You need Xcode (or the Command Line Tools) and the Blood **0.0.30** toolchain. Blood is pre-alpha, so other versions may not compile this code.
 
 ```sh
-curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.28
+curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.30
 git clone https://github.com/dicka88/blood-media-viewer.git
 cd blood-media-viewer
 ./build-app.sh            # builds "build/Media Viewer.app"
 ./build-app.sh --install  # also copies it to /Applications
 ```
+
+The first build also downloads FFmpeg and dav1d, checks them against fixed checksums and compiles them, which takes a few minutes and needs Python 3. They are kept in `~/Library/Caches/blood-media-viewer`.
 
 Run the checks with `blood check`, `blood test` and `blood lint`.
 
@@ -93,10 +98,11 @@ Run the checks with `blood check`, `blood test` and `blood lint`.
 | `view.blood` | UI, built with Blood's `pkg/ui` |
 | `gpu.blood` | Texture cache and prefetch |
 | `media.m` | Decoding with ImageIO, Core Image on Metal, PDFKit and AVFoundation |
+| `codecs/` | The library with FFmpeg and dav1d, loaded when a file needs it, and the scripts that build it |
 | `library.m` | Listing and watching the folder, Finder tags, moving files and undo |
 | `native.m` | Toolbar, menus, trackpad, file actions and window behaviour |
 
-Video frames and photos reach Metal through shared pixel buffers, without a CPU copy. While a video plays with nothing drawn over it, a system `AVPlayerLayer` shows it, so no frame is redrawn by the toolkit.
+Video frames and photos reach Metal through shared pixel buffers, without a CPU copy. While a video plays with nothing drawn over it, a system layer shows it, so no frame is redrawn by the toolkit: `AVPlayerLayer` for what macOS plays, `AVSampleBufferDisplayLayer` for what FFmpeg decodes. FFmpeg uses the chip's video unit for H.264, HEVC, VP9, MPEG-2, MPEG-4 and ProRes, and for AV1 from M3 on. Meanwhile only the progress slider is drawn, once for each pixel it moves.
 
 ## Performance
 
@@ -105,13 +111,19 @@ Approximate figures from an M1 Pro, measured during development on builds before
 - Cold start to first picture: about 0.6–0.7 s
 - Opening a file while the app is running: about 0.35 s
 - Clean release build: 25–28 s; after a one-line change: about 1.5 s
-- App size: about 2.3 MB
-- Video playback (0.4.1, app process): about 9% CPU and 80–135 MB, down from about 25% and 190–245 MB in 0.4.0, on 1080p and 4K test clips
+- App size: about 8 MB (4 MB zipped), of which 6 MB are the extra decoders. They are loaded only when a file needs them
+- Video playback (app process, M1 Pro, 4K 30 fps clips): about 5–8% CPU and 135–215 MB for HEVC and VP9; about 30% CPU and 550 MB for AV1, which this chip has no video unit for
 
 ## Limitations
 
 - macOS on Apple silicon only
 - A viewer, not an editor: no annotation, cropping or PDF text selection
 - At most 100,000 files are listed; changes on some network volumes are not noticed
-- SVG files are offered by "Open With" but are not supported
+- HDR pictures are shown in standard range. Subtitles and a choice of sound track are missing
+- RealMedia, Cinepak, Indeo, Sorenson Video, Bink, Flash Screen Video and similar old video codecs are left out to keep the app small
+- Old or rare formats such as XCF, WBMP, MNG, EPS, Cineon and Sigma X3F do not open, nor do copy-protected videos
 - Some window and input behaviour relies on workarounds for gaps in the pre-alpha UI toolkit, which a new Blood version may break
+
+## Licences of included software
+
+The app contains [FFmpeg](https://ffmpeg.org) (LGPL 2.1 or later) and [dav1d](https://code.videolan.org/videolan/dav1d) (BSD 2-Clause) in the separate, replaceable library `libcodecs.dylib`. See [codecs/LICENSES.txt](codecs/LICENSES.txt).

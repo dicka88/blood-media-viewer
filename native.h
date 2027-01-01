@@ -15,7 +15,15 @@ enum {
     EvPoint,   // right click, in points from the top left
 };
 #ifdef __OBJC__
-@class NSString;
+#include "codecs/codecs.h"
+@class NSString, NSURL;
+@class CIImage;
+// Defined in media.m: any picture file, upright and in full size; the colour
+// space of everything on screen; and the decoders for what macOS can not open.
+CIImage *vp_picture(NSURL *url);
+CGColorSpaceRef vp_screen_space(void);
+const VcApi *vp_codecs(void);
+
 void vp_push(uint32_t kind, float x, float y, NSString *path);
 #endif
 

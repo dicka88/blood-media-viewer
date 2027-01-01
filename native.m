@@ -136,7 +136,7 @@ static BOOL vp_started_in_background(void) {
 - (void)about:(id)sender {
     [NSApp orderFrontStandardAboutPanelWithOptions:@{
         NSAboutPanelOptionCredits : [[NSAttributedString alloc]
-            initWithString:@"Photo, video and PDF viewer.\nWritten in Blood 0.0.28, drawn with Metal."
+            initWithString:@"Photo, video and PDF viewer.\nWritten in Blood 0.0.30, drawn with Metal."
                 attributes:@{NSForegroundColorAttributeName : NSColor.secondaryLabelColor,
                              NSFontAttributeName : [NSFont systemFontOfSize:11]}],
     }];
@@ -791,6 +791,13 @@ static NSEvent *vp_next_event(id app, SEL cmd, NSEventMask mask, NSDate *until, 
     }
 }
 
+// The toolkit marks what it draws as sRGB. Pictures come in Display P3, which
+// differs in its primaries only, so the mark is all that has to change.
+static void vp_tag_layers(CALayer *layer) {
+    if ([layer isKindOfClass:CAMetalLayer.class]) ((CAMetalLayer *)layer).colorspace = vp_screen_space();
+    for (CALayer *inner in layer.sublayers) vp_tag_layers(inner);
+}
+
 void vp_app_start(uint64_t host) {
     static BOOL started;
     if (started) return;
@@ -801,6 +808,7 @@ void vp_app_start(uint64_t host) {
         // Not `isVisible`: after a start at login the window is still hidden.
         if ((w.styleMask & NSWindowStyleMaskTitled) && w.delegate && w.contentView) {
             g_window = w;
+            vp_tag_layers(w.contentView.superview.layer ?: w.contentView.layer);
             break;
         }
     }
@@ -939,7 +947,7 @@ static void vp_export(NSURL *url, uint32_t turns) {
     panel.nameFieldStringValue = [url.lastPathComponent.stringByDeletingPathExtension stringByAppendingString:@" copy"];
     [panel beginSheetModalForWindow:g_window completionHandler:^(NSModalResponse response) {
         if (response != NSModalResponseOK) return;
-        CIImage *image = [CIImage imageWithContentsOfURL:url options:@{kCIImageApplyOrientationProperty : @YES}];
+        CIImage *image = vp_picture(url);
         if (turns % 4) {
             const CGImagePropertyOrientation turned[4] = {kCGImagePropertyOrientationUp, kCGImagePropertyOrientationRight,
                                                           kCGImagePropertyOrientationDown, kCGImagePropertyOrientationLeft};
@@ -1078,6 +1086,16 @@ static void vp_movie_details(NSURL *url, VpLine line) {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
     AVURLAsset *asset = [AVURLAsset assetWithURL:url];
+    if (![asset tracksWithMediaType:AVMediaTypeVideo].count) {
+        char streams[200];
+        int w, h;
+        double length;
+        if (!vp_codecs() || !vp_codecs()->describe(url.fileSystemRepresentation, streams, sizeof streams, &w, &h, &length)) return;
+        if (length > 0) line(@"DURATION", [NSString stringWithFormat:@"%d:%02d", (int)length / 60, (int)length % 60]);
+        line(@"DIMENSIONS", [NSString stringWithFormat:@"%d x %d", w, h]);
+        line(@"CODEC", @(streams));
+        return;
+    }
     double seconds = CMTimeGetSeconds(asset.duration);
     if (seconds > 0) line(@"DURATION", [NSString stringWithFormat:@"%d:%02d", (int)seconds / 60, (int)seconds % 60]);
     AVAssetTrack *video = [asset tracksWithMediaType:AVMediaTypeVideo].firstObject;

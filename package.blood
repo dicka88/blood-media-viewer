@@ -8,6 +8,7 @@ Package {
         common: Link { include_dirs: ["."] }
         macos: Link {
             c_sources: ["media.m", "native.m", "library.m"]
+            libs: ["z"]
             c_flags: ["-fobjc-arc", "-Wall", "-Wextra"]
             frameworks: ["AVFoundation", "CoreServices", "QuartzCore", "CoreMedia", "CoreVideo", "CoreGraphics", "ImageIO", "CoreImage", "Metal", "Foundation", "AppKit", "PDFKit", "UniformTypeIdentifiers"]
         }

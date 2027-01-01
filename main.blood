@@ -417,7 +417,7 @@ fn run() -> u8 needs { std.sys.Host, ui.WindowHost, ui.MacUnsafeHost, ui.desktop
                 sh.window_with(ui.app.MAIN, "Media Viewer", spec)
                 if busy { sh.frame() }
                 // Frames are only polled for while the toolkit draws them.
-                if s.is_video { sh.every("video", std.time.millis(if !s.playing { 100 } else if s.video_native { 200 } else { 8 }), .Tick) }
+                if s.is_video { sh.every("video", std.time.millis(if !s.playing { 100 } else if s.video_native { slider_pace(s.dur_ms, track_width(s, s.win_w), s.scale).to_i64() } else { 8 }), .Tick) }
                 if !gpu.pending.is_empty() { sh.every("decode", std.time.millis(4), .Tick) }
                 if !gpu.retired.is_empty() { sh.every("retire", std.time.millis(120), .Tick) }
                 // Messages are mostly set outside `update`, so the timer that ends one is declared here.
@@ -587,7 +587,9 @@ fn run() -> u8 needs { std.sys.Host, ui.WindowHost, ui.MacUnsafeHost, ui.desktop
                 let dur: u32 = 0
                 let playing: u32 = 0
                 MediaSys.video_info(mut pos, mut dur, mut playing)
-                if pos / 250 != state.pos_ms / 250 || dur != state.dur_ms || (playing == 1) != state.playing {
+                let pace = if playing == 1 { slider_pace(dur, track_width(state, state.win_w), state.scale) } else { 1 }
+                let moved = if pos > state.pos_ms { pos - state.pos_ms } else { state.pos_ms - pos }
+                if moved >= pace || dur != state.dur_ms || (playing == 1) != state.playing {
                     state.pos_ms = pos
                     state.dur_ms = dur
                     state.playing = playing == 1
@@ -613,8 +615,8 @@ fn run() -> u8 needs { std.sys.Host, ui.WindowHost, ui.MacUnsafeHost, ui.desktop
             }
             // Where the bars are, so that clicks and gestures know what they are over.
             let above: u32 = if bars_shown(state) { 52 } else { 0 }
-            let below: u32 = if thumbs_shown(state) { 86 } else { 0 }
-            if state.is_video && bars_shown(state) && !state.grid { below += 42 }
+            let below: u32 = if thumbs_shown(state) { STRIP_H.to_u32() } else { 0 }
+            if state.is_video && bars_shown(state) && !state.grid { below += PLAYER_H.to_u32() }
             let beside: u32 = if state.info_open && !state.immersive && !state.grid { 260 } else { 0 }
             let count = state.names.len()
             let now_flags: u32 = if count > 0 { 1 } else { 0 }

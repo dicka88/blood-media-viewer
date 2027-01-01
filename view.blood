@@ -5,7 +5,7 @@ const STAGE_KEY: str = "stage"
 /// Laid-out size of the picture area in the main window.
 fn stage_rect(mut r: ui.app.Runner<ui.app.Main, Msg>) -> Option<ui.Rect> {
     let .Some(ix) = r.find_slot(ui.app.MAIN) else { return .None }
-    let id = ui.key("layers").child("root").child("middle").child("viewing").child(STAGE_KEY)
+    let id = ui.key("layers").child("root").child("middle").child("main").child("viewing").child(STAGE_KEY)
     let slot = r.take_slot(ix)
     if move slot is .Some(win) {
         let found = win.session.scene.rect_of(id)
@@ -105,8 +105,8 @@ fn picture(s: State, stage_w: f32, stage_h: f32, mut v: ui.View<Msg>) {
 
 /// Heights of the bars around the stage, and the width of each edge arrow.
 const TOOLBAR_H: f32 = 52.0
-const PLAYER_H: f32 = 42.0
-const STRIP_H: f32 = 86.0
+pub const PLAYER_H: f32 = 52.0
+pub const STRIP_H: f32 = 86.0
 const EDGE_W: f32 = 36.0
 
 fn stage(s: State, panel_w: f32, mut v: ui.View<Msg>) {
@@ -189,26 +189,51 @@ fn info_panel(s: State, width: f32, mut v: ui.View<Msg>) {
     }
 }
 
-fn video_bar(s: State, mut v: ui.View<Msg>) {
+/// Room for a time as long as the whole video's, so that nothing beside it moves.
+fn time_width(s: State) -> f32 { clock(s.dur_ms).len().to_f32() * 7.0 + 4.0 }
+
+/// A narrow bar leaves out the volume slider; the mute button stays.
+fn has_volume(width: f32) -> bool { width >= 480.0 }
+
+/// Length of the track on a bar of `width`: what the rest of the pill leaves.
+pub fn track_width(s: State, width: f32) -> f32 {
+    let others = if has_volume(width) { 314.0 } else { 246.0 }
+    std.num.clamp(width - 24.0 - others - 2.0 * time_width(s), 40.0, 900.0)
+}
+
+fn time(mut v: ui.View<Msg>, key: str, ms: u32, width: f32, align: ui.Align) {
+    let dim = v.style(ui.Style { font: ui.Font.sized(12.0, 0u8), color: .Some(ui.Theme.dark().muted) })
+    v.col(key, ui.Box { w: .Fixed { pt: width }, align }) { mut v => v.text("time", clock(ms), dim) }
+}
+
+fn video_bar(s: State, width: f32, mut v: ui.View<Msg>) {
     let t = ui.Theme.dark()
-    let pill = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x1c1c1eu32, 0.72)), radius: 17.0, pad: ui.Insets.xy(12.0, 2.0), border_w: 1.0, border: .Some(ui.Color.from_rgb(0xffffffu32, 0.12)) })
-    let dim = v.style(ui.Style { font: ui.Font.sized(12.0, 0u8), color: .Some(t.muted) })
-    let rate = v.style(ui.Style { font: ui.Font.sized(12.0, 0u8), color: .Some(t.muted), hover_bg: .Some(ui.Color.over_srgb(t.surface, t.text, 0.10)), radius: 7.0, pad: ui.Insets.xy(6.0, 5.0) })
+    let pill = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x1c1c1eu32, 0.72)), radius: 18.0, pad: ui.Insets.xy(8.0, 0.0), border_w: 1.0, border: .Some(ui.Color.from_rgb(0xffffffu32, 0.12)) })
+    let small = v.style(ui.Style { font: ui.Font.sized(12.0, 0u8), color: .Some(t.muted) })
+    let rate = v.style(ui.Style { hover_bg: .Some(ui.Color.over_srgb(t.surface, t.text, 0.10)), pressed_bg: .Some(ui.Color.over_srgb(t.surface, t.text, 0.20)), radius: 7.0, animate: true })
     let at = if s.dur_ms == 0 { 0.0 } else { s.pos_ms.to_f32() / s.dur_ms.to_f32() }
-    let width = std.num.clamp(s.stage_w - 440.0, 120.0, 900.0)
+    let times = time_width(s)
     v.row("player", ui.Box { h: .Fixed { pt: PLAYER_H }, align: .Center, justify: .Center }) { mut v =>
-        v.row("pill", ui.Box { w: .Hug, gap: 12.0, align: .Center, style: pill }) { mut v =>
+        v.row("pill", ui.Box { w: .Hug, h: .Fixed { pt: 36.0 }, gap: 10.0, align: .Center, style: pill }) { mut v =>
             tool(mut v, "play", if s.playing { "pause.fill" } else { "play.fill" }, "Play full screen, or pause", false, .Run { cmd: if s.playing { CMD_PLAY } else { CMD_PLAY_FULL } })
-            v.text("pos", clock(s.pos_ms), dim)
-            ui.kit.slider(mut v, "seek", "Seek", at, ui.kit.SliderSpec { width }, .Dark) { x: f32 =>
+            time(mut v, "pos", s.pos_ms, times, .End)
+            ui.kit.slider(mut v, "seek", "Seek", at, ui.kit.SliderSpec { width: track_width(s, width) }, .Dark) { x: f32 =>
                 Msg.Seek { ms: (std.num.clamp(x, 0.0, 1.0) * s.dur_ms.to_f32()).to_u32() }
             }
-            v.text("dur", clock(s.dur_ms), dim)
-            tool(mut v, "mute", if s.muted { "speaker.slash.fill" } else { "speaker.wave.2.fill" }, "Mute (M)", s.muted, .Run { cmd: CMD_MUTE })
-            ui.kit.slider(mut v, "volume", "Volume", if s.muted { 0.0 } else { s.volume.to_f32() / 100.0 }, ui.kit.SliderSpec { width: 64.0 }, .Dark) { x: f32 =>
-                Msg.Volume { percent: (std.num.clamp(x, 0.0, 1.0) * 100.0).to_u32() }
+            time(mut v, "dur", s.dur_ms, times, .Start)
+            v.row("sound", ui.Box { w: .Hug, gap: 4.0, align: .Center }) { mut v =>
+                tool(mut v, "mute", if s.muted { "speaker.slash.fill" } else { "speaker.wave.2.fill" }, "Mute (M)", s.muted, .Run { cmd: CMD_MUTE })
+                if has_volume(width) {
+                    ui.kit.slider(mut v, "volume", "Volume", if s.muted { 0.0 } else { s.volume.to_f32() / 100.0 }, ui.kit.SliderSpec { width: 64.0 }, .Dark) { x: f32 =>
+                        Msg.Volume { percent: (std.num.clamp(x, 0.0, 1.0) * 100.0).to_u32() }
+                    }
+                }
             }
-            v.button_styled("speed", speed_text(s.speed), rate, .Run { cmd: if s.speed >= 200 { CMD_SLOWER } else { CMD_FASTER } })
+            v.col("speed", ui.Box { w: .Fixed { pt: 44.0 }, h: .Fixed { pt: 30.0 }, align: .Center, justify: .Center, style: rate }) { mut v =>
+                v.on_click(.Run { cmd: if s.speed >= 200 { CMD_SLOWER } else { CMD_FASTER } })
+                v.describe_label("Speed ${speed_text(s.speed)}")
+                v.text("rate", speed_text(s.speed), small)
+            }
             tool(mut v, "repeat", "repeat", "Repeat (R)", s.repeat, .Run { cmd: CMD_LOOP })
         }
     }
@@ -295,7 +320,7 @@ fn overlay(s: State, strip: f32, player: f32, mut v: ui.View<Msg>) {
     v.col("over", ui.Box { w: .Fill, h: .Fill }) { mut v =>
         v.spacer("middle", .Fill, .Fill)
         if s.immersive && player > 0.01 {
-            v.col("playing", ui.Box { h: .Fixed { pt: PLAYER_H * player }, style: clip }) { mut v => video_bar(s, mut v) }
+            v.col("playing", ui.Box { h: .Fixed { pt: PLAYER_H * player }, style: clip }) { mut v => video_bar(s, v.width(), mut v) }
         }
         if strip > 0.01 {
             v.col("thumbs", ui.Box { h: .Fixed { pt: STRIP_H * strip }, style: clip }) { mut v => filmstrip(s, mut v) }
@@ -332,6 +357,8 @@ fn draw(s: State, mut v: ui.View<Msg>) {
     let floating = s.immersive || s.autohide
     let strip = v.spring("strip", if floating && thumbs_shown(s) { 1.0 } else { 0.0 }, motion.SETTLE)
     let player = v.spring("playerbar", if s.immersive && s.is_video && s.pointer_active { 1.0 } else { 0.0 }, motion.SETTLE)
+    let open = v.spring("info", if s.info_open && s.names.len() > 0 && !s.immersive { 1.0 } else { 0.0 }, motion.SETTLE)
+    let panel = 260.0 * open
     v.stack("layers", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
         v.col("root", ui.Box { h: .Fill, style: root }) { mut v =>
             // The system toolbar lies over this strip of the window.
@@ -340,20 +367,21 @@ fn draw(s: State, mut v: ui.View<Msg>) {
                 grid(s, mut v)
                 return
             }
-            let open = v.spring("info", if s.info_open && s.names.len() > 0 && !s.immersive { 1.0 } else { 0.0 }, motion.SETTLE)
             v.row("middle", ui.Box { h: .Fill }) { mut v =>
-                stage(s, 260.0 * open, mut v)
-                if open > 0.01 { info_panel(s, 260.0 * open, mut v) }
+                v.col("main", ui.Box { h: .Fill }) { mut v =>
+                    stage(s, panel, mut v)
+                    if s.is_video && !s.immersive { video_bar(s, v.width() - panel, mut v) }
+                }
+                if open > 0.01 { info_panel(s, panel, mut v) }
             }
-            if !s.immersive {
-                if s.is_video { video_bar(s, mut v) }
-                if !s.autohide && s.names.len() > 0 { filmstrip(s, mut v) }
-            }
+            if !s.immersive && !s.autohide && s.names.len() > 0 { filmstrip(s, mut v) }
         }
         if floating && (strip > 0.01 || player > 0.01) { overlay(s, strip, player, mut v) }
         if s.is_video && !s.playing && !s.immersive && !s.grid {
-            // Its own full size layer, which is what centres the button.
-            v.col("bigplay", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v => big_play(mut v) }
+            // Its own layer, inset by the bars, which centres the button on the picture.
+            let below = PLAYER_H + if s.autohide { 0.0 } else { STRIP_H }
+            let around = v.style(ui.Style { pad: ui.Insets { left: 0.0, top: TOOLBAR_H, right: panel, bottom: below } })
+            v.col("bigplay", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: around }) { mut v => big_play(mut v) }
         }
         if !s.toast.is_empty() { toast(s, mut v) }
         if s.help_open {

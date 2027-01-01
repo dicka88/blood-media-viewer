@@ -220,32 +220,31 @@ pub fn State.new() -> State {
     }
 }
 
-pub fn is_media(name: str) -> bool {
+/// Everyday, graphics and icon formats, then those of cameras, scanners and science.
+const PICTURES: str = " jpg jpeg jpe jfif jif jpf png apng gif webp heic heif hif heics heifs avci avcs avif avifs jxl tif tiff bmp dib svg svgz pdf ai psd psb ico icns cur jp2 j2k j2c jpc jpx jls mpo tga targa exr hdr pct pict pic sgi rgb rgba bw dds ktx ktx2 astc pvr qoi pcx dpx xbm xpm xwd ras sun pbm pgm ppm pnm pam pfm fits fit fts dcm "
+
+/// Camera raw files, decoded by the system like any other picture.
+const RAWS: str = " dng cr2 cr3 crw nef nrw arw sr2 srf axr raf orf ori rw2 rwl raw pef srw 3fr fff iiq mos mef mrw erf dcr kdc k25 dxo "
+
+const VIDEOS: str = " mp4 mov m4v qt mkv webm avi divx xvid wmv asf flv f4v mpg mpeg mpe m1v m2v mpv mp2v mp4v vob evo ts mts m2ts m2t tp trp tod mod 3gp 3g2 3gpp ogv ogm dv dif mxf nut mj2 mjpg mjpeg y4m ivf h263 h264 264 avc h265 265 hevc obu vc1 "
+
+fn has_kind(list: str, name: str) -> bool {
     let low = std.text.ascii_lower_str(name)
-    if low.starts_with(".") { return false }
-    low.ends_with(".jpg") || low.ends_with(".jpeg") || low.ends_with(".png") || low.ends_with(".heic")
-        || low.ends_with(".gif") || low.ends_with(".webp") || low.ends_with(".tif") || low.ends_with(".tiff")
-        || low.ends_with(".bmp") || low.ends_with(".heif") || low.ends_with(".hif") || low.ends_with(".avif")
-        || low.ends_with(".jxl") || low.ends_with(".jp2") || low.ends_with(".psd") || low.ends_with(".ico")
-        || low.ends_with(".tga") || low.ends_with(".exr") || low.ends_with(".pdf") || is_raw(low) || is_video(name)
+    let from = low.len()
+    while from > 0 && low.byte(from - 1) != 46 { from -= 1 }
+    if from < 2 || from == low.len() { return false }
+    let ending = low[from..low.len()]
+    !ending.contains(" ") && list.contains(" ${ending} ")
+}
+
+pub fn is_media(name: str) -> bool {
+    !name.starts_with(".") && (has_kind(PICTURES, name) || has_kind(RAWS, name) || is_video(name))
 }
 
 /// Kinds of pictures that can hold an animation.
-pub fn may_animate(name: str) -> bool {
-    let low = std.text.ascii_lower_str(name)
-    low.ends_with(".gif") || low.ends_with(".webp") || low.ends_with(".png") || low.ends_with(".avif")
-}
+pub fn may_animate(name: str) -> bool { has_kind(" gif webp png apng avif avifs heics heifs ", name) }
 
-/// Camera raw files, decoded by the system like any other picture.
-fn is_raw(low: str) -> bool {
-    low.ends_with(".dng") || low.ends_with(".cr2") || low.ends_with(".cr3") || low.ends_with(".nef")
-        || low.ends_with(".arw") || low.ends_with(".raf") || low.ends_with(".orf") || low.ends_with(".rw2")
-}
-
-pub fn is_video(name: str) -> bool {
-    let low = std.text.ascii_lower_str(name)
-    low.ends_with(".mp4") || low.ends_with(".mov") || low.ends_with(".m4v")
-}
+pub fn is_video(name: str) -> bool { has_kind(VIDEOS, name) }
 
 /// The small letter for an ASCII capital.
 fn small(c: u8) -> u8 { if c >= 65 && c <= 90 { c + 32 } else { c } }
@@ -367,6 +366,12 @@ pub fn shown_size(s: State, stage_w: f32, stage_h: f32) -> ui.Size {
 }
 
 /// `m:ss` for a position in milliseconds.
+/// Time between two drawings of the progress slider while a video plays: as long
+/// as its knob needs for one pixel, within 60 a second and 5 a second.
+pub fn slider_pace(dur_ms: u32, track: f32, scale: f32) -> u32 {
+    std.num.clamp(dur_ms.to_f32() / std.num.max(track * scale, 1.0), 16.0, 200.0).to_u32()
+}
+
 pub fn clock(ms: u32) -> str {
     let total = ms / 1000
     let secs = total % 60
@@ -642,6 +647,9 @@ test "media files are recognised by extension" {
     assert is_media("a.JPG")
     assert is_media("clip.mov")
     assert is_media("scan.PDF")
+    assert is_media("show.MKV") && is_video("show.MKV") && is_video("a.b.webm")
+    assert is_media("logo.svg") && !is_video("logo.svg")
+    assert !is_media("mkv") && !is_media(".mkv") && !is_media("a.") && !is_media("a.mk") && !is_media("a.mkv webm")
     assert is_media("IMG_1.CR3")
     assert !is_media("notes.txt")
     assert !is_media("._a.jpg")
@@ -688,6 +696,13 @@ test "seeking moves by seconds in a long video" {
     s.pos_ms = 3000
     command(mut s, CMD_SEEK_BACK)
     assert s.wants.seek == .Some(0)
+}
+
+test "the progress slider is drawn once per pixel" {
+    assert slider_pace(3000, 700.0, 2.0) == 16
+    assert slider_pace(60000, 750.0, 2.0) == 40
+    assert slider_pace(7200000, 700.0, 2.0) == 200
+    assert slider_pace(0, 0.0, 2.0) == 16
 }
 
 test "filmstrip fills the width and keeps the selection in range" {

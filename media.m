@@ -8,7 +8,10 @@
 #import <CoreVideo/CoreVideo.h>
 #import <ImageIO/ImageIO.h>
 #import <QuartzCore/QuartzCore.h>
+#include <dlfcn.h>
 #include <unistd.h>
+#include <zlib.h>
+#include "codecs/codecs.h"
 #include "media.h"
 #include "native.h"
 
@@ -21,9 +24,33 @@ static NSURL *vp_url(const uint8_t *path, size_t len) {
     return s ? [NSURL fileURLWithPath:s] : nil;
 }
 
-static BOOL vp_is_video(NSURL *url) {
-    NSString *e = url.pathExtension.lowercaseString;
-    return [@[ @"mp4", @"mov", @"m4v" ] containsObject:e];
+static BOOL vp_has_extension(NSURL *url, NSArray<NSString *> *list) {
+    return [list containsObject:url.pathExtension.lowercaseString];
+}
+
+// The decoders for what macOS can not open. They are a library of their own,
+// loaded when the first such file turns up; NULL if it is missing.
+const VcApi *vp_codecs(void) {
+    static const VcApi *api;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSString *bundled = [NSBundle.mainBundle.privateFrameworksPath stringByAppendingPathComponent:@"libcodecs.dylib"];
+        NSString *beside = [NSBundle.mainBundle.executablePath.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"libcodecs.dylib"];
+        void *library = dlopen(bundled.fileSystemRepresentation, RTLD_NOW | RTLD_LOCAL) ?: dlopen(beside.fileSystemRepresentation, RTLD_NOW | RTLD_LOCAL);
+        const VcApi *(*get)(void) = library ? (const VcApi *(*)(void))dlsym(library, "vc_api") : NULL;
+        if (get) api = get();
+        else NSLog(@"no extra decoders: %s", dlerror());
+    });
+    return api;
+}
+
+// The colours of everything on screen. Display P3 covers all an iPhone photo
+// holds and has the transfer curve of sRGB, which the toolkit's shaders assume.
+CGColorSpaceRef vp_screen_space(void) {
+    static CGColorSpaceRef space;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ space = CGColorSpaceCreateWithName(kCGColorSpaceDisplayP3); });
+    return space;
 }
 
 // One Metal-backed Core Image context does decoding, orientation, scaling and cropping.
@@ -31,16 +58,14 @@ static CIContext *vp_context(void) {
     static CIContext *ctx;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        // The screen gets 8-bit sRGB, so half-float working buffers would only cost memory.
-        CGColorSpaceRef srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        // The screen gets 8 bits per channel, so half-float working buffers would only cost memory.
         ctx = [CIContext contextWithMTLDevice:MTLCreateSystemDefaultDevice()
                                       options:@{
             kCIContextCacheIntermediates : @NO,
             kCIContextMemoryLimit : @64, // megabytes
             kCIContextWorkingFormat : @(kCIFormatBGRA8),
-            kCIContextWorkingColorSpace : (__bridge id)srgb,
+            kCIContextWorkingColorSpace : (__bridge id)vp_screen_space(),
         }];
-        CGColorSpaceRelease(srgb);
     });
     return ctx;
 }
@@ -53,7 +78,8 @@ static NSDictionary *vp_buffer_attributes(void) {
 }
 
 static BOOL vp_is_pdf(NSURL *url) {
-    return [url.pathExtension.lowercaseString isEqualToString:@"pdf"];
+    // Illustrator files hold a PDF copy of their drawing.
+    return vp_has_extension(url, @[ @"pdf", @"ai" ]);
 }
 
 // Creating the GPU context and compiling its first kernels takes long enough to
@@ -88,9 +114,7 @@ static CIImage *vp_pdf_image(NSURL *url, uint32_t max_dim, uint32_t page_index,
         CGSize size = turned ? CGSizeMake(box.size.height, box.size.width) : box.size;
         double scale = max_dim / MAX(1.0, MAX(size.width, size.height));
         size_t w = MAX(1, (size_t)(size.width * scale)), h = MAX(1, (size_t)(size.height * scale));
-        CGColorSpaceRef srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-        CGContextRef ctx = CGBitmapContextCreate(NULL, w, h, 8, 0, srgb, (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
-        CGColorSpaceRelease(srgb);
+        CGContextRef ctx = CGBitmapContextCreate(NULL, w, h, 8, 0, vp_screen_space(), (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
         if (ctx) {
             CGContextSetRGBFillColor(ctx, 1, 1, 1, 1);
             CGContextFillRect(ctx, CGRectMake(0, 0, w, h));
@@ -111,38 +135,131 @@ static CIImage *vp_pdf_image(NSURL *url, uint32_t max_dim, uint32_t page_index,
     return image;
 }
 
-static CIImage *vp_source_image(NSURL *url, uint32_t max_dim) {
-    if (vp_is_video(url)) {
-        AVURLAsset *asset = [AVURLAsset assetWithURL:url];
-        AVAssetImageGenerator *gen = [AVAssetImageGenerator assetImageGeneratorWithAsset:asset];
-        gen.appliesPreferredTrackTransform = YES;
-        gen.maximumSize = CGSizeMake(max_dim * 2, max_dim * 2);
+// A frame near the start of a video.
+static CIImage *vp_video_image(NSURL *url, uint32_t max_dim) {
+    AVURLAsset *asset = [AVURLAsset assetWithURL:url];
+    AVAssetImageGenerator *gen = [AVAssetImageGenerator assetImageGeneratorWithAsset:asset];
+    gen.appliesPreferredTrackTransform = YES;
+    gen.maximumSize = CGSizeMake(max_dim * 2, max_dim * 2);
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
-        CGImageRef frame = [gen copyCGImageAtTime:CMTimeMake(1, 10) actualTime:NULL error:NULL];
+    CGImageRef frame = [gen copyCGImageAtTime:CMTimeMake(1, 10) actualTime:NULL error:NULL];
 #pragma clang diagnostic pop
-        if (!frame) return nil;
-        CIImage *image = [CIImage imageWithCGImage:frame];
-        CGImageRelease(frame);
-        return image;
+    if (!frame) return nil;
+    CIImage *image = [CIImage imageWithCGImage:frame];
+    CGImageRelease(frame);
+    return image;
+}
+
+static BOOL vp_is_svg(NSURL *url) { return vp_has_extension(url, @[ @"svg", @"svgz" ]); }
+
+// The contents of a gzip file, up to 64 MB.
+static NSData *vp_gunzip(NSData *data) {
+    NSMutableData *out = [NSMutableData dataWithLength:64 << 20];
+    z_stream z = {.next_in = (Bytef *)data.bytes, .avail_in = (uInt)data.length, .next_out = out.mutableBytes, .avail_out = (uInt)out.length};
+    // 16 more than the window size asks for a gzip header.
+    if (inflateInit2(&z, 15 + 16) != Z_OK) return nil;
+    int end = inflate(&z, Z_FINISH);
+    out.length = z.total_out;
+    inflateEnd(&z);
+    return end == Z_STREAM_END ? out : nil;
+}
+
+// Draws an SVG with its longer edge at `max_dim` pixels. It has no pixels of its
+// own, so a small one counts as 1024 pixels large.
+static CIImage *vp_svg_image(NSURL *url, uint32_t max_dim, CGSize *natural) {
+    NSData *data = [NSData dataWithContentsOfURL:url];
+    if (vp_has_extension(url, @[ @"svgz" ])) data = vp_gunzip(data);
+    NSImage *drawing = data ? [[NSImage alloc] initWithData:data] : nil;
+    CGSize size = drawing.size;
+    if (!drawing || size.width < 0.01 || size.height < 0.01) return nil;
+    double longest = MAX(size.width, size.height), grow = MAX(1.0, 1024 / longest), scale = max_dim / longest;
+    *natural = CGSizeMake(round(size.width * grow), round(size.height * grow));
+    size_t w = MAX(1, (size_t)lround(size.width * scale)), h = MAX(1, (size_t)lround(size.height * scale));
+    CGContextRef ctx = CGBitmapContextCreate(NULL, w, h, 8, 0, vp_screen_space(), (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
+    if (!ctx) return nil;
+    [NSGraphicsContext saveGraphicsState];
+    NSGraphicsContext.currentContext = [NSGraphicsContext graphicsContextWithCGContext:ctx flipped:NO];
+    [drawing drawInRect:NSMakeRect(0, 0, w, h)];
+    [NSGraphicsContext restoreGraphicsState];
+    CGImageRef bitmap = CGBitmapContextCreateImage(ctx);
+    CGContextRelease(ctx);
+    CIImage *image = bitmap ? [CIImage imageWithCGImage:bitmap] : nil;
+    CGImageRelease(bitmap);
+    return image;
+}
+
+// Icon files hold one drawing in many sizes; this opens the largest.
+static CIImage *vp_icon_image(NSURL *url) {
+    CGImageSourceRef src = CGImageSourceCreateWithURL((__bridge CFURLRef)url, NULL);
+    if (!src) return nil;
+    size_t best = 0, widest = 0;
+    for (size_t i = 0; i < CGImageSourceGetCount(src); i++) {
+        NSDictionary *about = CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(src, i, NULL));
+        size_t width = [about[(__bridge id)kCGImagePropertyPixelWidth] unsignedLongValue];
+        if (width > widest) {
+            widest = width;
+            best = i;
+        }
+    }
+    CGImageRef icon = CGImageSourceCreateImageAtIndex(src, best, NULL);
+    CFRelease(src);
+    CIImage *image = icon ? [CIImage imageWithCGImage:icon] : nil;
+    CGImageRelease(icon);
+    return image;
+}
+
+// Any picture or video, by the system if it can and else by the extra decoders.
+// `clear` says that the picture may have transparent parts.
+static CIImage *vp_source_image(NSURL *url, uint32_t max_dim, BOOL *clear) {
+    *clear = NO;
+    CIImage *image = nil;
+    if (vp_is_svg(url)) {
+        CGSize natural;
+        *clear = YES;
+        return vp_svg_image(url, max_dim, &natural);
+    }
+    if (vp_has_extension(url, @[ @"ico", @"icns", @"cur" ])) {
+        *clear = YES;
+        image = vp_icon_image(url);
+        if (image) return image;
     }
     // ImageIO's subsampled decode beats Core Image for small JPEG thumbnails.
-    NSString *ext = url.pathExtension.lowercaseString;
-    if (max_dim <= 320 && ![@[ @"heic", @"heif", @"hif" ] containsObject:ext]) {
+    BOOL movie = vp_has_extension(url, @[ @"mp4", @"mov", @"m4v" ]);
+    if (!movie && max_dim <= 320 && !vp_has_extension(url, @[ @"heic", @"heif", @"hif" ])) {
         CGImageSourceRef src = CGImageSourceCreateWithURL((__bridge CFURLRef)url, NULL);
-        if (!src) return nil;
-        CGImageRef thumb = CGImageSourceCreateThumbnailAtIndex(src, 0, (__bridge CFDictionaryRef)@{
+        CGImageRef thumb = src ? CGImageSourceCreateThumbnailAtIndex(src, 0, (__bridge CFDictionaryRef)@{
             (__bridge id)kCGImageSourceCreateThumbnailFromImageAlways : @YES,
             (__bridge id)kCGImageSourceCreateThumbnailWithTransform : @YES,
             (__bridge id)kCGImageSourceThumbnailMaxPixelSize : @(max_dim * 2),
-        });
-        CFRelease(src);
-        if (!thumb) return nil;
-        CIImage *image = [CIImage imageWithCGImage:thumb];
-        CGImageRelease(thumb);
-        return image;
+        }) : NULL;
+        if (src) CFRelease(src);
+        if (thumb) {
+            image = [CIImage imageWithCGImage:thumb];
+            CGImageRelease(thumb);
+            return image;
+        }
+    } else if (!movie) {
+        image = [CIImage imageWithContentsOfURL:url options:@{ kCIImageApplyOrientationProperty : @YES }];
+        if (image && !CGRectIsEmpty(image.extent)) {
+            *clear = [image.properties[(__bridge id)kCGImagePropertyHasAlpha] boolValue];
+            return image;
+        }
     }
-    return [CIImage imageWithContentsOfURL:url options:@{ kCIImageApplyOrientationProperty : @YES }];
+    image = vp_video_image(url, max_dim);
+    if (image) return image;
+    bool transparent = false;
+    CVPixelBufferRef buffer = vp_codecs() ? vp_codecs()->still(url.fileSystemRepresentation, 0.1, &transparent) : NULL;
+    if (!buffer) return nil;
+    *clear = transparent;
+    image = [CIImage imageWithCVPixelBuffer:buffer];
+    CVPixelBufferRelease(buffer);
+    return image;
+}
+
+CIImage *vp_picture(NSURL *url) {
+    BOOL clear;
+    return vp_source_image(url, 4096, &clear);
 }
 
 static CIImage *vp_to_origin(CIImage *image) {
@@ -186,10 +303,8 @@ static CVPixelBufferRef vp_new_buffer(size_t w, size_t h) CF_RETURNS_RETAINED {
 
 // Draws `from` of the image into the buffer at `at`.
 static BOOL vp_draw(CIImage *image, CGRect from, CVPixelBufferRef buffer, CGPoint at, NSString *name) {
-    CGColorSpaceRef srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
     CIRenderDestination *dest = [[CIRenderDestination alloc] initWithPixelBuffer:buffer];
-    dest.colorSpace = srgb;
-    CGColorSpaceRelease(srgb);
+    dest.colorSpace = vp_screen_space();
     NSError *error = nil;
     CIRenderTask *task = [vp_context() startTaskToRender:image fromRect:from toDestination:dest atPoint:at error:&error];
     if (task && [task waitUntilCompletedAndReturnError:&error]) return YES;
@@ -204,11 +319,14 @@ static CVPixelBufferRef vp_render(NSURL *url, uint32_t size, uint32_t mode, uint
     // `size` is a longest edge, or a width << 16 | height box to fit inside.
     uint32_t box_w = size >> 16, box_h = size & 0xffff;
     uint32_t max_dim = box_w ? MAX(box_w, box_h) : size;
-    BOOL pdf = vp_is_pdf(url);
-    CIImage *image = pdf ? vp_pdf_image(url, max_dim, page, pages, natural) : vp_source_image(url, max_dim);
+    BOOL pdf = vp_is_pdf(url), svg = vp_is_svg(url), clear = svg;
+    // A drawing is sharp at any size, so it is drawn larger instead of enlarged.
+    if (svg && mode == VpSharp) max_dim = 4096;
+    CIImage *image = pdf ? vp_pdf_image(url, max_dim, page, pages, natural)
+                     : svg ? vp_svg_image(url, max_dim, natural) : vp_source_image(url, max_dim, &clear);
     if (!image || CGRectIsEmpty(image.extent) || CGRectIsInfinite(image.extent)) return NULL;
-    if (!pdf) *natural = image.extent.size;
-    BOOL clear = mode != VpSquare && [image.properties[(__bridge id)kCGImagePropertyHasAlpha] boolValue];
+    if (!pdf && !svg) *natural = image.extent.size;
+    if (mode == VpSquare) clear = NO;
     image = vp_turn(image, turns);
     if (turns % 2) *natural = CGSizeMake(natural->height, natural->width);
     if (mode == VpSquare) {
@@ -218,7 +336,7 @@ static CVPixelBufferRef vp_render(NSURL *url, uint32_t size, uint32_t mode, uint
                                                         CGRectGetMidY(e) - side / 2, side, side)];
     }
     image = vp_to_origin(image);
-    if (mode == VpSharp) {
+    if (mode == VpSharp && !svg) {
         double steps = vp_steps(image.extent.size);
         image = [[image imageBySamplingNearest] imageByApplyingTransform:CGAffineTransformMakeScale(steps, steps)];
         max_dim = 16384;
@@ -367,7 +485,8 @@ void vp_cell_request(const uint8_t *path, size_t path_len, uint64_t row, uint32_
             if (!kept) return;
             uint32_t pages = 0;
             CGSize natural = CGSizeZero;
-            CIImage *image = vp_is_pdf(url) ? vp_pdf_image(url, side * 2, 0, &pages, &natural) : vp_source_image(url, side);
+            BOOL clear;
+            CIImage *image = vp_is_pdf(url) ? vp_pdf_image(url, side * 2, 0, &pages, &natural) : vp_source_image(url, side, &clear);
             if (!image || CGRectIsEmpty(image.extent) || CGRectIsInfinite(image.extent)) return;
             CGRect e = image.extent;
             CGFloat edge = MIN(e.size.width, e.size.height);
@@ -471,9 +590,15 @@ int32_t vp_anim_frame(uint64_t *buffer) {
 }
 
 static AVPlayer *g_player;
+// Set instead of the player for a video that needs the extra decoders.
+static VcMovie *g_movie;
+static BOOL g_muted;
 static BOOL g_loop = YES;
 static float g_speed = 1, g_volume = 1;
 static AVPlayerItemVideoOutput *g_output;
+// While the slider is dragged only one seek runs; the next one goes to where it is then.
+static BOOL g_seeking;
+static CMTime g_seek_to;
 static BOOL g_ended;
 static id g_end_watch;
 
@@ -502,7 +627,8 @@ static void vp_surface_hide(void) {
 uint32_t vp_video_surface(float x, float y, float w, float h, uint32_t on) {
     @autoreleasepool {
         NSView *content = vp_content_view();
-        if (!content || !g_player) return 0;
+        CALayer *shown = g_movie ? vp_codecs()->layer(g_movie) : g_layer;
+        if (!content || (!g_player && !shown)) return 0;
         NSRect rect = NSMakeRect(x, content.isFlipped ? y : content.bounds.size.height - y - h, w, h);
         BOOL moved = !NSEqualRects(rect, g_rect);
         g_rect = rect;
@@ -512,6 +638,7 @@ uint32_t vp_video_surface(float x, float y, float w, float h, uint32_t on) {
             if (g_layered) {
                 g_layered = NO;
                 g_handoff = YES;
+                if (g_movie) vp_codecs()->direct(g_movie, false);
                 if (moved) vp_surface_hide();
             }
             return 0;
@@ -521,14 +648,22 @@ uint32_t vp_video_surface(float x, float y, float w, float h, uint32_t on) {
         if (CACurrentMediaTime() - g_clear_since < 0.4) return 0;
         if (!g_surface) {
             g_surface = [[VpVideoView alloc] initWithFrame:rect];
-            g_layer = [AVPlayerLayer layer];
-            g_layer.videoGravity = AVLayerVideoGravityResizeAspect;
-            g_surface.layer = g_layer;
+            g_surface.layer = [CALayer layer];
             g_surface.wantsLayer = YES;
+        }
+        if (!shown) {
+            shown = g_layer = [AVPlayerLayer layer];
+            g_layer.videoGravity = AVLayerVideoGravityResizeAspect;
         }
         if (g_surface.superview != content) [content addSubview:g_surface];
         g_surface.frame = rect;
-        g_layer.player = g_player;
+        [CATransaction begin];
+        CATransaction.disableActions = YES;
+        if (g_surface.layer.sublayers.firstObject != shown) g_surface.layer.sublayers = @[ shown ];
+        shown.frame = g_surface.layer.bounds;
+        [CATransaction commit];
+        if (g_movie) vp_codecs()->direct(g_movie, true);
+        else g_layer.player = g_player;
         g_surface.hidden = NO;
         g_handoff = NO;
         g_layered = YES;
@@ -538,9 +673,13 @@ uint32_t vp_video_surface(float x, float y, float w, float h, uint32_t on) {
 
 void vp_video_close(void) {
     vp_surface_hide();
+    g_surface.layer.sublayers = nil;
     g_layer.player = nil;
+    g_seeking = NO;
     g_layered = NO;
     g_clear_since = 0;
+    if (g_movie) vp_codecs()->close(g_movie);
+    g_movie = NULL;
     [g_player pause];
     if (g_end_watch) [NSNotificationCenter.defaultCenter removeObserver:g_end_watch];
     g_end_watch = nil;
@@ -549,12 +688,34 @@ void vp_video_close(void) {
     g_output = nil;
 }
 
+// Can the system play every picture and sound track of this file?
+static BOOL vp_system_plays(AVURLAsset *asset) {
+    // It opens raw DV files but stays on their first frame.
+    if (vp_has_extension(asset.URL, @[ @"dv" ])) return NO;
+    BOOL video = NO;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    for (AVAssetTrack *track in asset.tracks) {
+        BOOL picture = [track.mediaType isEqualToString:AVMediaTypeVideo];
+        if (!picture && ![track.mediaType isEqualToString:AVMediaTypeAudio]) continue;
+        if (!track.decodable) return NO;
+        video |= picture;
+    }
+    return video && asset.playable;
+#pragma clang diagnostic pop
+}
+
 int32_t vp_video_open(const uint8_t *path, size_t path_len, uint32_t autoplay) {
     @autoreleasepool {
         vp_video_close();
         NSURL *url = vp_url(path, path_len);
         if (!url) return -1;
         AVURLAsset *asset = [AVURLAsset assetWithURL:url];
+        if (!vp_system_plays(asset)) {
+            const VcApi *codecs = vp_codecs();
+            g_movie = codecs ? codecs->open(url.fileSystemRepresentation, autoplay, g_speed, g_volume, g_muted) : NULL;
+            return g_movie ? 0 : -3;
+        }
         AVPlayerItem *item = [AVPlayerItem playerItemWithAsset:asset];
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
@@ -570,7 +731,13 @@ int32_t vp_video_open(const uint8_t *path, size_t path_len, uint32_t autoplay) {
 #pragma clang diagnostic pop
         if (size.width < 1 || size.height < 1) return -2;
         double scale = MIN(1.0, 2560.0 / MAX(size.width, size.height));
-        g_output = [[AVPlayerItemVideoOutput alloc] initWithPixelBufferAttributes:@{
+        g_output = [[AVPlayerItemVideoOutput alloc] initWithOutputSettings:@{
+            AVVideoAllowWideColorKey : @YES,
+            AVVideoColorPropertiesKey : @{
+                AVVideoColorPrimariesKey : AVVideoColorPrimaries_P3_D65,
+                AVVideoTransferFunctionKey : AVVideoTransferFunction_IEC_sRGB,
+                AVVideoYCbCrMatrixKey : AVVideoYCbCrMatrix_ITU_R_709_2,
+            },
             (id)kCVPixelBufferPixelFormatTypeKey : @(kCVPixelFormatType_32BGRA),
             (id)kCVPixelBufferIOSurfacePropertiesKey : @{},
             (id)kCVPixelBufferMetalCompatibilityKey : @YES,
@@ -594,6 +761,13 @@ static BOOL vp_at_end(void) {
 }
 
 void vp_video_toggle(void) {
+    if (g_movie) {
+        bool playing;
+        double pos, length;
+        vp_codecs()->info(g_movie, &pos, &length, &playing);
+        vp_codecs()->play(g_movie, !playing);
+        return;
+    }
     if (!g_player) return;
     if (g_player.rate != 0) {
         [g_player pause];
@@ -607,10 +781,12 @@ void vp_video_loop(uint32_t on) { g_loop = on != 0; }
 
 void vp_video_speed(uint32_t percent) {
     g_speed = percent / 100.0f;
+    if (g_movie) vp_codecs()->speed(g_movie, g_speed);
     if (g_player.rate != 0) g_player.rate = g_speed;
 }
 
 void vp_video_step(int32_t frames) {
+    if (g_movie) vp_codecs()->step(g_movie, frames);
     [g_player pause];
     [g_player.currentItem stepByCount:frames];
 }
@@ -620,6 +796,7 @@ static NSString *const VpVolume = @"volume";
 void vp_video_volume(uint32_t percent) {
     g_volume = MIN(percent, 100u) / 100.0f;
     g_player.volume = g_volume;
+    if (g_movie) vp_codecs()->volume(g_movie, g_volume);
     [NSUserDefaults.standardUserDefaults setInteger:(NSInteger)percent forKey:VpVolume];
 }
 
@@ -633,6 +810,15 @@ uint32_t vp_video_volume_saved(void) {
 // Returns 1 when a new frame is ready. The caller owns `buffer`.
 int32_t vp_video_frame(uint32_t *w, uint32_t *h, uint64_t *buffer) {
     @autoreleasepool {
+        if (g_movie) {
+            CVPixelBufferRef frame = vp_codecs()->frame(g_movie, g_loop);
+            if (!frame) return 0;
+            if (g_handoff) vp_surface_hide();
+            *w = (uint32_t)CVPixelBufferGetWidth(frame);
+            *h = (uint32_t)CVPixelBufferGetHeight(frame);
+            *buffer = (uint64_t)(uintptr_t)frame;
+            return 1;
+        }
         if (!g_player) return 0;
         AVPlayerItem *item = g_player.currentItem;
         // Playing to the end pauses the player; seeking or stepping there does not count.
@@ -660,20 +846,49 @@ void vp_video_info(uint32_t *pos_ms, uint32_t *dur_ms, uint32_t *playing) {
     *pos_ms = 0;
     *dur_ms = 0;
     *playing = 0;
+    if (g_movie) {
+        double pos, length;
+        bool on;
+        vp_codecs()->info(g_movie, &pos, &length, &on);
+        *pos_ms = (uint32_t)(pos * 1000);
+        *dur_ms = (uint32_t)(length * 1000);
+        *playing = on;
+        return;
+    }
     if (!g_player) return;
     AVPlayerItem *item = g_player.currentItem;
     if (CMTIME_IS_NUMERIC(item.duration)) *dur_ms = (uint32_t)(CMTimeGetSeconds(item.duration) * 1000);
-    if (CMTIME_IS_NUMERIC(item.currentTime)) *pos_ms = (uint32_t)MAX(0.0, CMTimeGetSeconds(item.currentTime) * 1000);
+    CMTime now = g_seeking ? g_seek_to : item.currentTime;
+    if (CMTIME_IS_NUMERIC(now)) *pos_ms = (uint32_t)MAX(0.0, CMTimeGetSeconds(now) * 1000);
     *playing = g_player.rate != 0;
 }
 
+static void vp_seek_on(void) {
+    g_seeking = YES;
+    CMTime to = g_seek_to;
+    AVPlayer *player = g_player;
+    [player seekToTime:to toleranceBefore:kCMTimeZero toleranceAfter:kCMTimeZero completionHandler:^(BOOL finished) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (player != g_player || !g_seeking) return;
+            if (finished && CMTimeCompare(to, g_seek_to) != 0) vp_seek_on();
+            else g_seeking = NO;
+        });
+    }];
+}
+
 void vp_video_seek(uint32_t ms) {
+    if (g_movie) {
+        vp_codecs()->seek(g_movie, ms / 1000.0);
+        return;
+    }
     AVPlayerItem *item = g_player.currentItem;
     if (!item || !CMTIME_IS_NUMERIC(item.duration)) return;
-    CMTime to = CMTimeMinimum(CMTimeMake(ms, 1000), item.duration);
-    [g_player seekToTime:to toleranceBefore:kCMTimeZero toleranceAfter:kCMTimeZero];
+    g_seek_to = CMTimeMinimum(CMTimeMake(ms, 1000), item.duration);
+    if (!g_seeking) vp_seek_on();
 }
 
 void vp_video_mute(uint32_t muted) {
-    g_player.muted = muted != 0;
+    g_muted = muted != 0;
+    g_player.muted = g_muted;
+    if (g_movie) vp_codecs()->mute(g_movie, g_muted);
 }

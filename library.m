@@ -1,6 +1,8 @@
 #import <AppKit/AppKit.h>
 #import <CoreServices/CoreServices.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+#include <fcntl.h>
+#include <unistd.h>
 #include "native.h"
 #include "library.h"
 
@@ -28,18 +30,38 @@ static uint32_t vp_stars(NSArray<NSString *> *tags) {
     return 0;
 }
 
-// Leaves out what can not be a picture, video or PDF; the exact choice is made
+// Leaves out what is surely no picture, video or PDF; the exact choice is made
 // by `is_media` in state.blood. Types the system does not know pass.
 static BOOL vp_may_show(NSString *ext, NSMutableDictionary<NSString *, NSNumber *> *known) {
     if (!ext.length) return NO;
     NSNumber *answer = known[ext];
     if (!answer) {
         UTType *type = [UTType typeWithFilenameExtension:ext];
-        answer = @(!type || type.dynamic || [type conformsToType:UTTypeImage] ||
-                   [type conformsToType:UTTypeMovie] || [type conformsToType:UTTypePDF]);
+        BOOL shown = !type || type.dynamic || [type conformsToType:UTTypeImage] ||
+                     [type conformsToType:UTTypeMovie] || [type conformsToType:UTTypePDF];
+        if (!shown) {
+            shown = YES;
+            for (UTType *other in @[ UTTypeText, UTTypeAudio, UTTypeArchive, UTTypeExecutable, UTTypeFont, UTTypeCompositeContent ]) {
+                if ([type conformsToType:other]) shown = NO;
+            }
+        }
+        answer = @(shown);
         known[ext] = answer;
     }
     return answer.boolValue;
+}
+
+// TypeScript and Go use these endings too. Video starts with a sync byte, which
+// Blu-ray streams put after a four byte clock, or with an MPEG start code.
+static BOOL vp_is_stream(NSURL *url) {
+    NSString *ext = url.pathExtension.lowercaseString;
+    if (![ext isEqualToString:@"ts"] && ![ext isEqualToString:@"mod"]) return YES;
+    uint8_t head[5] = {0};
+    int file = open(url.fileSystemRepresentation, O_RDONLY | O_NONBLOCK);
+    if (file < 0) return NO;
+    ssize_t got = read(file, head, sizeof head);
+    close(file);
+    return got == sizeof head && (head[0] == 0x47 || head[4] == 0x47 || (!head[0] && !head[1] && head[2] == 1));
 }
 
 // Reading the tags takes most of the time, so the first listing goes without.
@@ -61,6 +83,7 @@ static NSData *vp_list(NSString *folder, BOOL deep, BOOL tags) {
         for (NSURL *url in walk) {
             @autoreleasepool {
                 if (!vp_may_show(url.pathExtension.lowercaseString, known)) continue;
+                if (!vp_is_stream(url)) continue;
                 NSString *name = url.relativePath;
                 NSDictionary *info = [url resourceValuesForKeys:keys error:NULL];
                 if (!info || [info[NSURLIsDirectoryKey] boolValue]) continue;
