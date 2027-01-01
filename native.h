@@ -11,6 +11,8 @@ void vp_app_state(uint32_t zoomed, const uint8_t *title, size_t title_len, const
                   size_t subtitle_len, uint32_t top, uint32_t bottom, uint32_t right, uint32_t flags);
 void vp_fullscreen(uint32_t on);
 uint32_t vp_window_width(void);
+// Screen pixels per point of the display the window is on.
+float vp_window_scale(void);
 uint32_t vp_resizing(void);
 // Copy, print, export, edit, wallpaper and new window for the file on screen; 0 on success.
 int32_t vp_action(uint32_t cmd, const uint8_t *path, size_t path_len, uint32_t turns);

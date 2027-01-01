@@ -58,6 +58,9 @@ pub fn Gpu.new() -> Gpu {
     Gpu { free, pending: Set.new(), generation: 0, retired: [], full: .None, full_at: 0, full_page: 0, full_turns: 0 }
 }
 
+/// Folder generations wrap round here, the most `request_key` has room for.
+const GENERATIONS: u64 = 4096
+
 /// Identifies one decode request: folder generation, PDF page, item, quarter turns and variant.
 pub fn request_key(generation: u64, at: u64, variant: u64, page: u32, turns: u32) -> u64 {
     generation * 4503599627370496 + page.to_u64() * 4294967296 + at * 16 + turns.to_u64() * 4 + variant
@@ -120,7 +123,7 @@ fn release_folder(mut s: State, mut gpu: Gpu) {
         forget_photo(mut s, mut gpu, i)
     }
     drop_full(mut gpu)
-    gpu.generation += 1
+    gpu.generation = (gpu.generation + 1) % GENERATIONS
     gpu.pending = Set.new()
     s.main = ui.ImageId.none()
 }
@@ -241,6 +244,11 @@ test "neighbourhood wraps round the ends" {
     assert is_near(9, 0, 10) && is_near(1, 0, 10)
     assert !is_near(2, 0, 10)
     assert !is_near(0, 0, 0)
+}
+
+test "request keys keep the last generation" {
+    let key = request_key(GENERATIONS - 1, 9, FULL, 70000, 3)
+    assert key / 4503599627370496 == GENERATIONS - 1
 }
 
 test "preview boxes follow the stage in steps" {

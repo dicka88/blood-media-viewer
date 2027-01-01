@@ -4,7 +4,6 @@ namespace viewer
 const CELL: f32 = 76.0
 const STRIP_MAX: u64 = 40
 const SLIDE_MS: i64 = 3500
-const MIN_ZOOM: f32 = 1.0
 const MAX_ZOOM: f32 = 8.0
 
 @derive(Copy, Eq)
@@ -12,7 +11,7 @@ pub enum Msg {
     /// A command number shared with native.m.
     Run { cmd: u32 }
     Pick { at: u64 }
-    Seek { permille: u32 }
+    Seek { ms: u32 }
     Clicked
     SlideTick
     Tick
@@ -75,6 +74,7 @@ pub struct Wants {
     pub native: u32 = 0
     pub trash: bool = false
     pub undo: bool = false
+    /// Where to move the video to, in milliseconds.
     pub seek: Option<u32> = .None
     pub fullscreen: Option<bool> = .None
     pub save_prefs: bool = false
@@ -92,6 +92,10 @@ pub struct State {
     /// Pixel size of the file itself, for "Actual Size" and the info panel.
     pub source_w: u32
     pub source_h: u32
+    /// Fills the stage however small it is: a video or a PDF page.
+    pub enlarge: bool
+    /// Screen pixels per point: 2 on a Retina display, else 1.
+    pub scale: f32
     pub is_video: bool
     pub stage_x: f32
     pub stage_y: f32
@@ -141,7 +145,7 @@ pub struct State {
 pub fn State.new() -> State {
     State {
         folder: "", names: [], selected: 0, thumbs: Map.new(), photos: Map.new(),
-        main: ui.ImageId.none(), main_w: 0, main_h: 0, source_w: 0, source_h: 0, is_video: false,
+        main: ui.ImageId.none(), main_w: 0, main_h: 0, source_w: 0, source_h: 0, enlarge: false, scale: 2.0, is_video: false,
         stage_x: 0.0, stage_y: 52.0, video_native: false, stage_w: 1076.0, stage_h: 560.0, box_w: 2304, box_h: 1536, zoom: 1.0, pan_x: 0.5, pan_y: 0.5, smooth_zoom: true,
         turns: 0, page: 0, pages: 0, shown_count: 0, details: "", info_open: false, immersive: false, pointer_active: false, pointer_low: false, autohide: false, fullscreen: false, strip: 15, help_open: false, slideshow: false,
         pos_ms: 0, dur_ms: 0, playing: false, muted: false, toast: "", toast_id: 0, wants: Wants {},
@@ -153,7 +157,9 @@ pub fn is_media(name: str) -> bool {
     if low.starts_with(".") { return false }
     low.ends_with(".jpg") || low.ends_with(".jpeg") || low.ends_with(".png") || low.ends_with(".heic")
         || low.ends_with(".gif") || low.ends_with(".webp") || low.ends_with(".tif") || low.ends_with(".tiff")
-        || low.ends_with(".bmp") || low.ends_with(".pdf") || is_raw(low) || is_video(name)
+        || low.ends_with(".bmp") || low.ends_with(".heif") || low.ends_with(".hif") || low.ends_with(".avif")
+        || low.ends_with(".jxl") || low.ends_with(".jp2") || low.ends_with(".psd") || low.ends_with(".ico")
+        || low.ends_with(".tga") || low.ends_with(".exr") || low.ends_with(".pdf") || is_raw(low) || is_video(name)
 }
 
 /// Camera raw files, decoded by the system like any other picture.
@@ -165,6 +171,58 @@ fn is_raw(low: str) -> bool {
 pub fn is_video(name: str) -> bool {
     let low = std.text.ascii_lower_str(name)
     low.ends_with(".mp4") || low.ends_with(".mov") || low.ends_with(".m4v")
+}
+
+fn is_digit(c: u8) -> bool { c >= 48 && c <= 57 }
+
+/// End of the run of digits in `s` that starts at `from`.
+fn digits_end(s: str, from: u64) -> u64 {
+    let at = from
+    loop {
+        if at >= s.len() || !is_digit(s.byte(at)) { return at }
+        at += 1
+    }
+}
+
+/// Start of the number at `from`, without its leading zeros.
+fn skip_zeros(s: str, from: u64) -> u64 {
+    let at = from
+    loop {
+        if at >= s.len() || s.byte(at) != 48 { return at }
+        at += 1
+    }
+}
+
+/// Order of two file names as people read them: numbers by value, and capitals
+/// beside small letters.
+pub fn name_order(a: str, b: str) -> std.Ordering {
+    let x = std.text.ascii_lower_str(a)
+    let y = std.text.ascii_lower_str(b)
+    let i: u64 = 0
+    let j: u64 = 0
+    loop {
+        if i >= x.len() || j >= y.len() { break }
+        if is_digit(x.byte(i)) && is_digit(y.byte(j)) {
+            i = skip_zeros(x, i)
+            j = skip_zeros(y, j)
+            let end_i = digits_end(x, i)
+            let end_j = digits_end(y, j)
+            // Without leading zeros the longer number is the larger one.
+            if end_i - i != end_j - j { return (end_i - i).cmp(end_j - j) }
+            loop {
+                if i >= end_i { break }
+                if x.byte(i) != y.byte(j) { return x.byte(i).cmp(y.byte(j)) }
+                i += 1
+                j += 1
+            }
+        } else {
+            if x.byte(i) != y.byte(j) { return x.byte(i).cmp(y.byte(j)) }
+            i += 1
+            j += 1
+        }
+    }
+    if x.len() - i != y.len() - j { return (x.len() - i).cmp(y.len() - j) }
+    a.cmp(b)
 }
 
 /// Thumbnails that fit across `width` points.
@@ -184,7 +242,7 @@ pub fn window_subtitle(s: State) -> str {
     if s.selected >= s.names.len() { return "" }
     let text = "${s.selected + 1} of ${s.names.len()}"
     if s.pages > 1 { text = "$text · Page ${s.page + 1} of ${s.pages}" }
-    if zoomed(s) { text = "$text · ${(s.zoom * 100.0).to_u32()}%" }
+    if scaled(s) { text = "$text · ${(s.zoom * 100.0).to_u32()}%" }
     text
 }
 
@@ -220,6 +278,14 @@ pub fn fit(w: u32, h: u32, stage_w: f32, stage_h: f32) -> ui.Size {
     ui.Size { w: pw * s, h: ph * s }
 }
 
+/// Size of the picture on screen at zoom 1: fitted to the stage, but a small one
+/// takes no more than a point per pixel.
+pub fn shown_size(s: State, stage_w: f32, stage_h: f32) -> ui.Size {
+    let size = fit(s.main_w, s.main_h, stage_w, stage_h)
+    if s.enlarge || s.source_w == 0 || size.w <= s.source_w.to_f32() { return size }
+    ui.Size { w: s.source_w.to_f32(), h: s.source_h.to_f32() }
+}
+
 /// `m:ss` for a position in milliseconds.
 pub fn clock(ms: u32) -> str {
     let total = ms / 1000
@@ -228,10 +294,15 @@ pub fn clock(ms: u32) -> str {
     "${total / 60}:$pad$secs"
 }
 
+/// Larger than the stage shows, so that it can be panned.
 pub fn zoomed(s: State) -> bool { s.zoom > 1.001 }
 
+/// Shown at any size other than the fitted one.
+pub fn scaled(s: State) -> bool { zoomed(s) || s.zoom < 0.999 }
+
 fn set_zoom(mut s: State, to: f32, smooth: bool) {
-    s.zoom = std.num.clamp(to, MIN_ZOOM, MAX_ZOOM)
+    // Only a picture whose actual size is smaller than the fitted one goes below it.
+    s.zoom = std.num.clamp(to, std.num.min(actual_zoom(s), 1.0), MAX_ZOOM)
     s.smooth_zoom = smooth
     if !zoomed(s) {
         s.pan_x = 0.5
@@ -242,7 +313,7 @@ fn set_zoom(mut s: State, to: f32, smooth: bool) {
 /// Moves the zoomed picture by screen points.
 pub fn pan_by(mut s: State, dx: f32, dy: f32) {
     if !zoomed(s) { return }
-    let size = fit(s.main_w, s.main_h, s.stage_w, s.stage_h)
+    let size = shown_size(s, s.stage_w, s.stage_h)
     if size.w <= 0.0 || size.h <= 0.0 { return }
     let reach = s.zoom - 1.0
     s.pan_x = std.num.clamp(s.pan_x - dx / (reach * size.w), 0.0, 1.0)
@@ -280,17 +351,19 @@ fn turn(mut s: State, forward: bool) {
     }
 }
 
-/// Scale that shows one file pixel per screen pixel on a 2x display.
+/// Scale that shows one file pixel per screen pixel.
 fn actual_zoom(s: State) -> f32 {
-    let size = fit(s.main_w, s.main_h, s.stage_w, s.stage_h)
-    if size.w <= 0.0 { return 1.0 }
-    s.source_w.to_f32() / (size.w * 2.0)
+    let size = shown_size(s, s.stage_w, s.stage_h)
+    if size.w <= 0.0 || s.source_w == 0 { return 1.0 }
+    // A PDF page is measured at two pixels per point on any display.
+    let scale = if s.pages > 0 { 2.0 } else { s.scale }
+    s.source_w.to_f32() / (size.w * scale)
 }
 
 fn seek_by(mut s: State, ms: i64) {
     if s.dur_ms == 0 { return }
     let at = std.num.clamp(s.pos_ms.to_i64() + ms, 0, s.dur_ms.to_i64())
-    s.wants.seek = .Some((at * 1000 / s.dur_ms.to_i64()).to_u32())
+    s.wants.seek = .Some(at.to_u32())
 }
 
 pub fn command(mut s: State, cmd: u32) {
@@ -382,7 +455,7 @@ fn update(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
     match msg {
         .Run { cmd } => command(mut s, cmd)
         .Pick { at } => if at < s.names.len() { select(mut s, at) }
-        .Seek { permille } => s.wants.seek = .Some(permille)
+        .Seek { ms } => s.wants.seek = .Some(ms)
         // A double click also goes full screen (native.m); its two clicks cancel out here.
         .Clicked => if s.is_video { s.wants.play = true }
         // A video is left to play until it is about to loop.
@@ -406,6 +479,48 @@ test "media files are recognised by extension" {
     assert !is_media("notes.txt")
     assert !is_media("._a.jpg")
     assert is_video("clip.MP4")
+    assert is_media("a.heif") && is_media("a.HIF") && is_media("a.avif") && is_media("a.jxl")
+}
+
+test "names sort by number and without regard to case" {
+    let names: Vec<str> = ["b.jpg", "IMG_10.jpg", "C.jpg", "IMG_2.jpg", "IMG_010.jpg", "img_1.jpg", "a.jpg", "IMG_2b.jpg", "IMG_.jpg"]
+    names.sort_by(name_order)
+    assert std.text.join(names, " ") == "a.jpg b.jpg C.jpg IMG_.jpg img_1.jpg IMG_2.jpg IMG_2b.jpg IMG_010.jpg IMG_10.jpg"
+}
+
+test "a small picture is not enlarged and actual size works" {
+    let s = State.new()
+    s.main_w = 64
+    s.main_h = 64
+    s.source_w = 64
+    s.source_h = 64
+    assert shown_size(s, s.stage_w, s.stage_h).w == 64.0
+    command(mut s, CMD_ACTUAL)
+    assert s.zoom == 0.5 && !zoomed(s) && scaled(s)
+    command(mut s, CMD_ZOOM_OUT)
+    assert s.zoom == 0.5
+    command(mut s, CMD_FIT)
+    assert s.zoom == 1.0
+    // On a display that is not Retina a point is a pixel.
+    s.scale = 1.0
+    command(mut s, CMD_ACTUAL)
+    assert s.zoom == 1.0
+    s.enlarge = true
+    assert shown_size(s, s.stage_w, s.stage_h).w == 560.0
+}
+
+test "seeking moves by seconds in a long video" {
+    let s = State.new()
+    s.is_video = true
+    s.dur_ms = 7200000
+    command(mut s, CMD_SEEK_FORWARD)
+    assert s.wants.seek == .Some(5000)
+    s.pos_ms = 7199000
+    command(mut s, CMD_SEEK_FORWARD)
+    assert s.wants.seek == .Some(7200000)
+    s.pos_ms = 3000
+    command(mut s, CMD_SEEK_BACK)
+    assert s.wants.seek == .Some(0)
 }
 
 test "filmstrip fills the width and keeps the selection in range" {

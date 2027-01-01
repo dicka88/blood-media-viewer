@@ -123,7 +123,7 @@ static CIImage *vp_source_image(NSURL *url, uint32_t max_dim) {
     }
     // ImageIO's subsampled decode beats Core Image for small JPEG thumbnails.
     NSString *ext = url.pathExtension.lowercaseString;
-    if (max_dim <= 320 && ![ext isEqualToString:@"heic"]) {
+    if (max_dim <= 320 && ![@[ @"heic", @"heif", @"hif" ] containsObject:ext]) {
         CGImageSourceRef src = CGImageSourceCreateWithURL((__bridge CFURLRef)url, NULL);
         if (!src) return nil;
         CGImageRef thumb = CGImageSourceCreateThumbnailAtIndex(src, 0, (__bridge CFDictionaryRef)@{
@@ -430,10 +430,10 @@ void vp_video_info(uint32_t *pos_ms, uint32_t *dur_ms, uint32_t *playing) {
     *playing = g_player.rate != 0;
 }
 
-void vp_video_seek(uint32_t permille) {
+void vp_video_seek(uint32_t ms) {
     AVPlayerItem *item = g_player.currentItem;
     if (!item || !CMTIME_IS_NUMERIC(item.duration)) return;
-    CMTime to = CMTimeMultiplyByRatio(item.duration, (int32_t)MIN(permille, 1000u), 1000);
+    CMTime to = CMTimeMinimum(CMTimeMake(ms, 1000), item.duration);
     [g_player seekToTime:to toleranceBefore:kCMTimeZero toleranceAfter:kCMTimeZero];
 }
 

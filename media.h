@@ -13,7 +13,7 @@ void vp_release(uint64_t buffer);
 int32_t vp_video_open(const uint8_t *path, size_t path_len, uint32_t autoplay);
 int32_t vp_video_frame(uint32_t *w, uint32_t *h, uint64_t *buffer);
 void vp_video_info(uint32_t *pos_ms, uint32_t *dur_ms, uint32_t *playing);
-void vp_video_seek(uint32_t permille);
+void vp_video_seek(uint32_t ms);
 void vp_video_mute(uint32_t muted);
 void vp_video_toggle(void);
 void vp_video_close(void);

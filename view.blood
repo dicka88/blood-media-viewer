@@ -79,7 +79,7 @@ fn picture(s: State, stage_w: f32, stage_h: f32, mut v: ui.View<Msg>) {
         if s.names.len() == 0 {
             empty_state(s, mut v)
         } else if !s.main.is_none() {
-            let size = fit(s.main_w, s.main_h, stage_w, stage_h)
+            let size = shown_size(s, stage_w, stage_h)
             let pic = v.style(ui.Style {
                 scale: s.zoom,
                 anchor_x: s.pan_x,
@@ -187,7 +187,7 @@ fn video_bar(s: State, mut v: ui.View<Msg>) {
             tool(mut v, "play", if s.playing { "pause.fill" } else { "play.fill" }, "Play full screen, or pause", false, .Run { cmd: if s.playing { CMD_PLAY } else { CMD_PLAY_FULL } })
             v.text("pos", clock(s.pos_ms), dim)
             ui.kit.slider(mut v, "seek", "Seek", at, ui.kit.SliderSpec { width }, .Dark) { x: f32 =>
-                Msg.Seek { permille: std.num.clamp(x * 1000.0, 0.0, 1000.0).to_u32() }
+                Msg.Seek { ms: (std.num.clamp(x, 0.0, 1.0) * s.dur_ms.to_f32()).to_u32() }
             }
             v.text("dur", clock(s.dur_ms), dim)
             tool(mut v, "mute", if s.muted { "speaker.slash.fill" } else { "speaker.wave.2.fill" }, "Mute (M)", s.muted, .Run { cmd: CMD_MUTE })

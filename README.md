@@ -7,7 +7,7 @@ A small, fast photo, video and PDF viewer for macOS, written in [Blood](https://
 ## Features
 
 - **Folder browsing:** open a file or a folder (or drag it onto the window) and step through everything in it
-- **Formats:** JPEG, PNG, HEIC/HEIF, GIF (first frame), WebP, TIFF, BMP, camera RAW (DNG, CR2, CR3, NEF, ARW, RAF, ORF, RW2), PDF, MP4, MOV, M4V
+- **Formats:** JPEG, PNG, HEIC/HEIF, AVIF, JPEG XL, GIF (first frame), WebP, TIFF, BMP, JPEG 2000, PSD, ICO, TGA, EXR, camera RAW (DNG, CR2, CR3, NEF, ARW, RAF, ORF, RW2), PDF, MP4, MOV, M4V
 - **Native look:** macOS toolbar, glass window background, thumbnail strip that can auto-hide (toolbar button or T; always auto-hides in full screen)
 - **Full screen:** double-click a picture to see only the picture; controls come back when the pointer moves
 - **Multiple windows:** Cmd+N puts a second window beside this one, to compare two pictures
@@ -27,7 +27,7 @@ A small, fast photo, video and PDF viewer for macOS, written in [Blood](https://
 
 Requires an **Apple silicon** Mac with macOS 15 or later. It has been tested on macOS 27 only.
 
-1. Download `Media-Viewer-0.4.1-macos-arm64.zip` from [Releases](../../releases/latest).
+1. Download `Media-Viewer-0.4.2-macos-arm64.zip` from [Releases](../../releases/latest).
 2. Unzip it and move **Media Viewer** to `/Applications`.
 3. The app is signed ad hoc and **not notarized**, so macOS blocks the first launch. Open **System Settings → Privacy & Security** and click **Open Anyway**, or remove the quarantine flag:
 

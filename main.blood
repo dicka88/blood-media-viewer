@@ -10,7 +10,7 @@ extern service MediaSys {
     fn video_close() = "vp_video_close"
     fn video_surface(x: f32, y: f32, w: f32, h: f32, on: u32) -> u32 = "vp_video_surface"
     fn video_info(mut pos_ms: u32, mut dur_ms: u32, mut playing: u32) = "vp_video_info"
-    fn video_seek(permille: u32) = "vp_video_seek"
+    fn video_seek(ms: u32) = "vp_video_seek"
     fn video_mute(muted: u32) = "vp_video_mute"
 }
 
@@ -20,6 +20,7 @@ extern service AppSys {
     fn state(zoomed: u32, title: [u8], subtitle: [u8], top: u32, bottom: u32, right: u32, flags: u32) = "vp_app_state"
     fn fullscreen(on: u32) = "vp_fullscreen"
     fn window_width() -> u32 = "vp_window_width"
+    fn window_scale() -> f32 = "vp_window_scale"
     fn resizing() -> u32 = "vp_resizing"
     fn action(cmd: u32, path: [u8], turns: u32) -> i32 = "vp_action"
     fn details(path: [u8], mut out: [u8], mut len: u64) = "vp_details"
@@ -35,14 +36,14 @@ fn details_of(path: str, mut buf: Vec<u8>) -> str needs { AppSys } {
     if text is .Ok(t) { t.clone() } else { "" }
 }
 
-/// Sorted media file names directly inside `folder`.
+/// Media file names, in reading order, directly inside `folder`.
 fn scan(folder: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
     let entries = std.sys.Fs.list(folder)?
     let names: Vec<str> = []
     for i in 0..entries.len() {
         if is_media(entries[i].name) { names.push(entries[i].name.clone()) }
     }
-    names.sort()
+    names.sort_by(name_order)
     names
 }
 
@@ -404,6 +405,7 @@ fn run() -> u8 needs { std.sys.Host, ui.WindowHost, ui.MacUnsafeHost, ui.desktop
                     state.source_w = t.source_w
                     state.source_h = t.source_h
                     state.pages = t.pages
+                    state.enlarge = t.pages > 0
                     if t.slot == 0 { say(mut state, "Cannot open this file") }
                     shown_at = std.perf.now_ns()
                     if bench { load_ms.push(ms_since(selected_at)) }
@@ -425,7 +427,7 @@ fn run() -> u8 needs { std.sys.Host, ui.WindowHost, ui.MacUnsafeHost, ui.desktop
             request_wanted(state, mut gpu)
 
             if state.is_video {
-                let clear = state.playing && !zoomed(state) && !state.help_open && state.toast.is_empty()
+                let clear = state.playing && !scaled(state) && !state.help_open && state.toast.is_empty()
                     && !(state.immersive && state.pointer_active) && !((state.autohide || state.fullscreen) && state.pointer_low)
                 state.video_native = MediaSys.video_surface(state.stage_x, state.stage_y, state.stage_w, state.stage_h, if clear { 1 } else { 0 }) != 0
                 let w: u32 = 0
@@ -441,6 +443,7 @@ fn run() -> u8 needs { std.sys.Host, ui.WindowHost, ui.MacUnsafeHost, ui.desktop
                         state.main_h = h
                         state.source_w = w
                         state.source_h = h
+                        state.enlarge = true
                         dirty = true
                     }
                     MediaSys.release(buffer)
@@ -464,6 +467,7 @@ fn run() -> u8 needs { std.sys.Host, ui.WindowHost, ui.MacUnsafeHost, ui.desktop
                 state.strip = strip_count(width.to_f32())
                 dirty = true
             }
+            state.scale = AppSys.window_scale()
             // Where the bars are, so that clicks and gestures know what they are over.
             let above: u32 = if bars_shown(state) { 52 } else { 0 }
             let below: u32 = if thumbs_shown(state) { 86 } else { 0 }

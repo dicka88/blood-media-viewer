@@ -769,6 +769,8 @@ uint32_t vp_resizing(void) { return g_edges != 0 || g_animation != nil; }
 
 uint32_t vp_window_width(void) { return (uint32_t)g_window.contentView.bounds.size.width; }
 
+float vp_window_scale(void) { return g_window ? (float)g_window.backingScaleFactor : 2; }
+
 void vp_fullscreen(uint32_t on) {
     dispatch_async(dispatch_get_main_queue(), ^{
         BOOL full = (g_window.styleMask & NSWindowStyleMaskFullScreen) != 0;
