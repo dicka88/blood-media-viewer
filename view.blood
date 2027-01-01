@@ -71,7 +71,9 @@ fn edge(mut v: ui.View<Msg>, key: str, symbol: str, label: str, cmd: u32) {
 }
 
 fn picture(s: State, stage_w: f32, stage_h: f32, mut v: ui.View<Msg>) {
-    let clip = v.style(ui.Style { clip_children: true })
+    let away = std.num.clamp(s.travel - v.spring("travel", s.travel, SLIDE), -1.0, 1.0)
+    let moving = !s.before.image.is_none() && !s.main.is_none() && s.names.len() > 0 && std.f32.abs(away) > 0.001
+    let clip = v.style(ui.Style { clip_children: true, snap_children: moving })
     v.col(STAGE_KEY, ui.Box { h: .Fill, align: .Center, justify: .Center, style: clip }) { mut v =>
         v.on_input_masked(ui.InputMask.of(.Down)) { move e: ui.InputEvent =>
             match e.kind {
@@ -85,21 +87,54 @@ fn picture(s: State, stage_w: f32, stage_h: f32, mut v: ui.View<Msg>) {
         }
         if s.names.len() == 0 {
             empty_state(s, mut v)
+        } else if moving {
+            slide(s, away, stage_w, stage_h, mut v)
         } else if !s.main.is_none() {
-            let size = shown_size(s, stage_w, stage_h)
-            let pic = v.style(ui.Style {
-                scale: s.zoom,
-                anchor_x: s.pan_x,
-                anchor_y: s.pan_y,
-                fade_enter: s.shown_count > 1,
-                // The outgoing picture fades as the next one fades in.
-                fade_exit: true,
-                animate: s.smooth_zoom,
-            })
-            // A new key per item, PDF page and turn makes each picture cross-fade.
-            let key = if s.is_video { "video" } else { "photo${s.names[s.selected]}-${s.page}-${s.turns}" }
-            v.image_styled(key, size, s.main, pic)
+            main_image(s, stage_w, stage_h, mut v)
+        } else if !s.before.image.is_none() {
+            // Until the first frame of a video is there.
+            v.image("before", shot_size(s.before, stage_w, stage_h), s.before.image)
         }
+    }
+}
+
+fn main_image(s: State, stage_w: f32, stage_h: f32, mut v: ui.View<Msg>) {
+    let pic = v.style(ui.Style {
+        scale: s.zoom,
+        anchor_x: s.pan_x,
+        anchor_y: s.pan_y,
+        // What does not slide in, such as another PDF page or a turn, cross-fades.
+        fade_enter: s.fades,
+        fade_exit: true,
+        animate: s.smooth_zoom,
+    })
+    // A new key for every picture shown.
+    v.image_styled("picture${s.shown_count}", shown_size(s, stage_w, stage_h), s.main, pic)
+}
+
+/// Two pictures side by side with a gap between them, pushed along. `away` is how
+/// far the new one still has to go: from 1, when it comes from the right, or -1.
+fn slide(s: State, away: f32, stage_w: f32, stage_h: f32, mut v: ui.View<Msg>) {
+    let x = std.f32.abs(away) * (stage_w + SLIDE_GAP)
+    let new_w = std.num.max(stage_w - x, 0.0)
+    let old_w = std.num.max(x - SLIDE_GAP, 0.0)
+    let forward = away > 0.0
+    v.row("slide", ui.Box { w: .Fixed { pt: stage_w }, h: .Fill }) { mut v =>
+        // The left one shows its right part, the right one its left part.
+        v.row("left", ui.Box { w: .Fixed { pt: if forward { old_w } else { new_w } }, h: .Fill, justify: .End }) { mut v =>
+            slide_half(s, !forward, stage_w, stage_h, mut v)
+        }
+        v.spacer("gap", .Fixed { pt: std.num.max(stage_w - new_w - old_w, 0.0) }, .Fill)
+        v.row("right", ui.Box { w: .Fixed { pt: if forward { new_w } else { old_w } }, h: .Fill, justify: .Start }) { mut v =>
+            slide_half(s, forward, stage_w, stage_h, mut v)
+        }
+    }
+}
+
+fn slide_half(s: State, new: bool, stage_w: f32, stage_h: f32, mut v: ui.View<Msg>) {
+    let p = if new { shot(s) } else { s.before }
+    v.col("half", ui.Box { w: .Fixed { pt: stage_w }, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+        v.image("image", shot_size(p, stage_w, stage_h), p.image)
     }
 }
 
@@ -108,6 +143,10 @@ const TOOLBAR_H: f32 = 52.0
 pub const PLAYER_H: f32 = 52.0
 pub const STRIP_H: f32 = 86.0
 const EDGE_W: f32 = 36.0
+
+/// How one picture makes way for the next, and the gap between the two.
+const SLIDE: motion.Token = motion.Token { enter: motion.Spring { duration: 0.32, bounce: 0.0 }, exit: motion.Spring { duration: 0.32, bounce: 0.0 } }
+const SLIDE_GAP: f32 = 24.0
 
 fn stage(s: State, panel_w: f32, mut v: ui.View<Msg>) {
     let arrows = s.names.len() > 1 && !zoomed(s) && !s.immersive
@@ -377,7 +416,7 @@ fn draw(s: State, mut v: ui.View<Msg>) {
             if !s.immersive && !s.autohide && s.names.len() > 0 { filmstrip(s, mut v) }
         }
         if floating && (strip > 0.01 || player > 0.01) { overlay(s, strip, player, mut v) }
-        if s.is_video && !s.playing && !s.immersive && !s.grid {
+        if s.is_video && !s.main.is_none() && !s.playing && !s.immersive && !s.grid {
             // Its own layer, inset by the bars, which centres the button on the picture.
             let below = PLAYER_H + if s.autohide { 0.0 } else { STRIP_H }
             let around = v.style(ui.Style { pad: ui.Insets { left: 0.0, top: TOOLBAR_H, right: panel, bottom: below } })

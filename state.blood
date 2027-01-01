@@ -122,6 +122,21 @@ pub struct Wants {
     pub player: bool = false
 }
 
+/// A picture as it lies on the stage.
+@derive(Copy)
+pub struct Shot {
+    pub image: ui.ImageId
+    pub w: u32
+    pub h: u32
+    /// Pixel size of the file itself.
+    pub source_w: u32
+    pub source_h: u32
+    /// Fills the stage however small it is.
+    pub enlarge: bool
+}
+
+pub fn no_shot() -> Shot { Shot { image: ui.ImageId.none(), w: 0, h: 0, source_w: 0, source_h: 0, enlarge: false } }
+
 pub struct State {
     pub folder: str
     /// Every file of the folder, in order.
@@ -179,6 +194,14 @@ pub struct State {
     pub pages: u32
     /// Pictures put on screen so far; the first appears without a fade.
     pub shown_count: u64
+    /// Which way the last selection went: 1 forward, -1 back, 0 for no slide.
+    pub heading: f32
+    /// Slides made so far, back ones subtracted. The view runs after this number.
+    pub travel: f32
+    /// The picture that slides out while the next one slides in.
+    pub before: Shot
+    /// The picture on the stage came without a slide, so it fades in.
+    pub fades: bool
     /// "LABEL\tvalue" lines about the file, for the info panel.
     pub details: str
     pub info_open: bool
@@ -215,7 +238,7 @@ pub fn State.new() -> State {
         grid: false, grid_y: 0.0, cells: Map.new(), cell_cols: 0, win_w: 1180.0, win_h: 800.0, selected: 0, thumbs: Map.new(), photos: Map.new(),
         main: ui.ImageId.none(), main_w: 0, main_h: 0, source_w: 0, source_h: 0, enlarge: false, scale: 2.0, is_video: false,
         stage_x: 0.0, stage_y: 52.0, video_native: false, stage_w: 1076.0, stage_h: 560.0, box_w: 2304, box_h: 1536, zoom: 1.0, pan_x: 0.5, pan_y: 0.5, smooth_zoom: true,
-        turns: 0, page: 0, pages: 0, shown_count: 0, details: "", info_open: false, immersive: false, pointer_active: false, pointer_low: false, autohide: false, fullscreen: false, strip: 15, help_open: false, slideshow: false,
+        turns: 0, page: 0, pages: 0, shown_count: 0, heading: 0.0, travel: 0.0, before: no_shot(), fades: false, details: "", info_open: false, immersive: false, pointer_active: false, pointer_low: false, autohide: false, fullscreen: false, strip: 15, help_open: false, slideshow: false,
         pos_ms: 0, dur_ms: 0, playing: false, muted: false, animated: false, repeat: true, speed: 100, volume: 100, toast: "", toast_id: 0, wants: Wants {},
     }
 }
@@ -359,19 +382,33 @@ pub fn fit(w: u32, h: u32, stage_w: f32, stage_h: f32) -> ui.Size {
 
 /// Size of the picture on screen at zoom 1: fitted to the stage, but a small one
 /// takes no more than a point per pixel.
-pub fn shown_size(s: State, stage_w: f32, stage_h: f32) -> ui.Size {
-    let size = fit(s.main_w, s.main_h, stage_w, stage_h)
-    if s.enlarge || s.source_w == 0 || size.w <= s.source_w.to_f32() { return size }
-    ui.Size { w: s.source_w.to_f32(), h: s.source_h.to_f32() }
+pub fn shown_size(s: State, stage_w: f32, stage_h: f32) -> ui.Size { shot_size(shot(s), stage_w, stage_h) }
+
+pub fn shot(s: State) -> Shot {
+    Shot { image: s.main, w: s.main_w, h: s.main_h, source_w: s.source_w, source_h: s.source_h, enlarge: s.enlarge }
 }
 
-/// `m:ss` for a position in milliseconds.
+pub fn shot_size(p: Shot, stage_w: f32, stage_h: f32) -> ui.Size {
+    let size = fit(p.w, p.h, stage_w, stage_h)
+    if p.enlarge || p.source_w == 0 || size.w <= p.source_w.to_f32() { return size }
+    ui.Size { w: p.source_w.to_f32(), h: p.source_h.to_f32() }
+}
+
+/// Puts the new picture on its way in, if there is one to push out.
+fn begin_slide(mut s: State) {
+    s.fades = s.before.image.is_none() && s.shown_count > 1
+    if s.before.image.is_none() { return }
+    s.travel += s.heading
+    s.heading = 0.0
+}
+
 /// Time between two drawings of the progress slider while a video plays: as long
 /// as its knob needs for one pixel, within 60 a second and 5 a second.
 pub fn slider_pace(dur_ms: u32, track: f32, scale: f32) -> u32 {
     std.num.clamp(dur_ms.to_f32() / std.num.max(track * scale, 1.0), 16.0, 200.0).to_u32()
 }
 
+/// `m:ss` for a position in milliseconds.
 pub fn clock(ms: u32) -> str {
     let total = ms / 1000
     let secs = total % 60
@@ -415,13 +452,17 @@ pub fn reset_view(mut s: State) {
 fn select(mut s: State, at: u64) {
     s.want = ""
     if at == s.selected { return }
+    s.heading = if s.grid { 0.0 } else if at > s.selected { 1.0 } else { -1.0 }
     s.selected = at
     reset_view(mut s)
 }
 
 fn step(mut s: State, forward: bool) {
     let count = s.names.len()
-    if count > 0 { select(mut s, (s.selected + if forward { 1 } else { count - 1 }) % count) }
+    if count < 2 { return }
+    select(mut s, (s.selected + if forward { 1 } else { count - 1 }) % count)
+    // Round the ends of the folder it goes on the same way.
+    if !s.grid { s.heading = if forward { 1.0 } else { -1.0 } }
 }
 
 /// Up and down turn the pages of a PDF, else step through the folder.
@@ -696,6 +737,25 @@ test "seeking moves by seconds in a long video" {
     s.pos_ms = 3000
     command(mut s, CMD_SEEK_BACK)
     assert s.wants.seek == .Some(0)
+}
+
+test "pictures slide the way the selection goes" {
+    let s = State.new()
+    s.names = ["a.jpg", "b.jpg", "c.jpg"]
+    step(mut s, false)
+    assert s.selected == 2 && s.heading == -1.0
+    step(mut s, true)
+    assert s.selected == 0 && s.heading == 1.0
+    select(mut s, 2)
+    assert s.heading == 1.0
+    begin_slide(mut s)
+    assert s.travel == 0.0
+    s.before = Shot { image: ui.ImageId.external(ui.ExternalSlot { raw: 3 }), ..no_shot() }
+    begin_slide(mut s)
+    assert s.travel == 1.0 && s.heading == 0.0 && !s.fades
+    s.grid = true
+    select(mut s, 0)
+    assert s.heading == 0.0
 }
 
 test "the progress slider is drawn once per pixel" {

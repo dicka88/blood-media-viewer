@@ -8,11 +8,13 @@ const THUMB_DIM: u32 = 160
 const THUMB_CACHE: u64 = 44
 /// Photos this many steps either side of the selection stay decoded.
 const AHEAD: u64 = 1
-/// External texture slot 1 is the video; the pictures use the rest (the toolkit has 64).
+/// External texture slots 1 and 2 are for videos and animations; the pictures use the rest (the toolkit has 64).
 const VIDEO_SLOT: u32 = 1
 const LAST_SLOT: u32 = 64
-/// A replaced picture stays bound this long, so it can fade out.
-const RETIRE_NS: u64 = 400000000
+/// A replaced picture stays bound this long, so it can slide or fade out.
+/// Until the slide from one picture to the next has ended.
+const SLIDE_IN_MS: u64 = 500
+const RETIRE_NS: u64 = 700000000
 
 /// Request variants.
 const THUMB: u64 = 0
@@ -73,7 +75,7 @@ pub struct Retired { pub slot: u32, pub since: u64 }
 
 pub fn Gpu.new() -> Gpu {
     let free: Vec<u32> = []
-    for slot in VIDEO_SLOT + 1..=LAST_SLOT { free.push(slot) }
+    for slot in VIDEO_SLOT + 2..=LAST_SLOT { free.push(slot) }
     Gpu { free, pending: Set.new(), generation: 0, retired: [], full: .None, full_at: 0, full_page: 0, full_turns: 0, full_sharp: false, shown: NOWHERE, cell_side: 0, cells_generation: 0 }
 }
 
@@ -146,6 +148,7 @@ fn release_folder(mut s: State, mut gpu: Gpu) {
     gpu.generation = (gpu.generation + 1) % GENERATIONS
     gpu.pending = Set.new()
     s.main = ui.ImageId.none()
+    s.before = no_shot()
 }
 
 /// Is `at` within `AHEAD` steps of the selection, counting round the ends?
@@ -161,7 +164,7 @@ fn evict_photos(mut s: State, mut gpu: Gpu) {
     for i in 0..s.photos.len() {
         let at = s.photos.keys_view()[i]
         // Never free the texture that is still on screen.
-        let on_screen = if s.photos.lookup(at) is .Some(t) { t.id() == s.main } else { false }
+        let on_screen = if s.photos.lookup(at) is .Some(t) { t.id() == s.main || t.id() == s.before.image } else { false }
         if !is_near(at, s.selected, count) && !on_screen { stale.push(at) }
     }
     for i in 0..stale.len() { forget_photo(mut s, mut gpu, stale[i]) }

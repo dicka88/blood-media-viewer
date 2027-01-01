@@ -14,6 +14,7 @@ A small, fast photo, video and PDF viewer for macOS, written in [Blood](https://
 - **Documents:** PDF
 - **Colour:** pictures and videos keep their Display P3 colours on a display that can show them
 - **Native look:** macOS toolbar, glass window background, thumbnail strip that can auto-hide (toolbar button or T; always auto-hides in full screen)
+- **Slide:** the next picture or video pushes the last one out, in the direction you go
 - **Full screen:** double-click a picture to see only the picture; controls come back when the pointer moves
 - **Multiple windows:** Cmd+N puts a second window beside this one, to compare two pictures
 - **Zoom:** small pictures (up to 6 megapixels) keep sharp pixel edges when enlarged; transparent ones lie on a checkerboard
@@ -34,7 +35,7 @@ A small, fast photo, video and PDF viewer for macOS, written in [Blood](https://
 
 Requires an **Apple silicon** Mac with macOS 15 or later. It has been tested on macOS 27 only.
 
-1. Download `Media-Viewer-0.6.0-macos-arm64.zip` from [Releases](../../releases/latest).
+1. Download `Media-Viewer-0.6.1-macos-arm64.zip` from [Releases](../../releases/latest).
 2. Unzip it and move **Media Viewer** to `/Applications`.
 3. The app is signed ad hoc and **not notarized**, so macOS blocks the first launch. Open **System Settings → Privacy & Security** and click **Open Anyway**, or remove the quarantine flag:
 

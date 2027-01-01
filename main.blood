@@ -181,6 +181,20 @@ fn open_path(mut s: State, mut gpu: Gpu, path: str) needs { std.sys.Env, std.sys
     save_setting("last-folder", folder)
 }
 
+/// Binds the frame a playing video is at, after its system layer has gone.
+fn take_frame(mut s: State, slot: ui.ExternalSlot, mut sh: ui.Window) needs { ui.WindowHost, ui.MacUnsafeHost, MediaSys } {
+    let w: u32 = 0
+    let h: u32 = 0
+    let buffer: u64 = 0
+    MediaSys.video_surface(s.stage_x, s.stage_y, s.stage_w, s.stage_h, 0)
+    if MediaSys.video_frame(mut w, mut h, mut buffer) != 1 { return }
+    if sh.bind_external(slot, ui.ExternalSource.PixelBuffer, buffer, true) {
+        s.main_w = w
+        s.main_h = h
+    }
+    MediaSys.release(buffer)
+}
+
 /// Runs the requests `update` could not do itself.
 fn perform(mut s: State, mut gpu: Gpu) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, ui.desktop.Host, MediaSys, AppSys } {
     if s.wants.open {
@@ -390,7 +404,9 @@ fn run() -> u8 needs { std.sys.Host, ui.WindowHost, ui.MacUnsafeHost, ui.desktop
     defer r.close()
 
     let path_buf: Vec<u8> = Vec.filled(4096, 0)
+    // Moving pictures take turns in two slots, so that one can slide out as the next slides in.
     let video_slot = ui.ExternalSlot { raw: VIDEO_SLOT }
+    let slid_at: u64 = 0
     let shown_page: u32 = 0
     let shown_turns: u32 = 0
     let title: str = ""
@@ -459,6 +475,8 @@ fn run() -> u8 needs { std.sys.Host, ui.WindowHost, ui.MacUnsafeHost, ui.desktop
                 dirty = true
             }
             if state.names.len() > 0 && !state.grid && state.selected != gpu.shown {
+                let old = gpu.shown
+                let passing = state.before
                 // A turned picture or later PDF page must not be cached as the original.
                 if (shown_page > 0 || shown_turns > 0) && gpu.shown < state.names.len() { forget_photo(mut state, mut gpu, gpu.shown) }
                 let shown = state.selected
@@ -470,9 +488,19 @@ fn run() -> u8 needs { std.sys.Host, ui.WindowHost, ui.MacUnsafeHost, ui.desktop
                 shown_turns = 0
                 selected_at = std.perf.now_ns()
                 waiting = false
+                let next = state.names[shown]
+                state.before = no_shot()
+                if state.heading != 0.0 && old != NOWHERE {
+                    if state.main == ui.ImageId.external(video_slot) {
+                        // The system layer had the last frames; the slide needs one from the toolkit.
+                        if state.video_native { take_frame(mut state, video_slot, mut sh) }
+                        video_slot = ui.ExternalSlot { raw: VIDEO_SLOT * 2 + 1 - video_slot.raw }
+                    }
+                    state.before = if state.main.is_none() { passing } else { shot(state) }
+                }
                 drop_full(mut gpu)
                 MediaSys.video_close()
-                state.is_video = is_video(state.names[shown])
+                state.is_video = is_video(next)
                 state.pos_ms = 0
                 state.dur_ms = 0
                 state.pages = 0
@@ -481,6 +509,7 @@ fn run() -> u8 needs { std.sys.Host, ui.WindowHost, ui.MacUnsafeHost, ui.desktop
                     state.main = ui.ImageId.none()
                     if MediaSys.video_open(std.path.join(state.folder, state.names[shown]), if state.immersive { 1 } else { 0 }) != 0 {
                         say(mut state, "Cannot play this video")
+                        state.before = no_shot()
                     }
                     if state.muted { MediaSys.video_mute(1) }
                     frames = 0
@@ -519,6 +548,8 @@ fn run() -> u8 needs { std.sys.Host, ui.WindowHost, ui.MacUnsafeHost, ui.desktop
                 if state.photos.lookup(gpu.shown) is .Some(t) {
                     waiting = false
                     state.shown_count += 1
+                    begin_slide(mut state)
+                    slid_at = std.perf.now_ns()
                     state.main = t.id()
                     state.main_w = t.w
                     state.main_h = t.h
@@ -561,8 +592,15 @@ fn run() -> u8 needs { std.sys.Host, ui.WindowHost, ui.MacUnsafeHost, ui.desktop
                     MediaSys.release(buffer)
                 }
             }
+            // The old picture is out of sight, or a video gives nothing to replace it.
+            if !state.before.image.is_none() && !waiting && ms_since(std.num.max(slid_at, selected_at)) > SLIDE_IN_MS {
+                let other = ui.ExternalSlot { raw: VIDEO_SLOT * 2 + 1 - video_slot.raw }
+                if state.before.image == ui.ImageId.external(other) { sh.clear_external(other) }
+                state.before = no_shot()
+                dirty = true
+            }
             if state.is_video {
-                let clear = state.playing && !state.grid && !scaled(state) && !state.help_open && state.toast.is_empty()
+                let clear = state.playing && frames > 0 && ms_since(slid_at) > SLIDE_IN_MS && !state.grid && !scaled(state) && !state.help_open && state.toast.is_empty()
                     && !(state.immersive && state.pointer_active) && !((state.autohide || state.fullscreen) && state.pointer_low)
                 state.video_native = MediaSys.video_surface(state.stage_x, state.stage_y, state.stage_w, state.stage_h, if clear { 1 } else { 0 }) != 0
                 let w: u32 = 0
@@ -572,6 +610,11 @@ fn run() -> u8 needs { std.sys.Host, ui.WindowHost, ui.MacUnsafeHost, ui.desktop
                     // Zero copy: the decoder's surface becomes the Metal texture.
                     if sh.bind_external(video_slot, ui.ExternalSource.PixelBuffer, buffer, true) {
                         if bench && frames == 0 { report("video_first_frame_ms", ms_since(selected_at)) }
+                        if frames == 0 {
+                            state.shown_count += 1
+                            begin_slide(mut state)
+                            slid_at = std.perf.now_ns()
+                        }
                         frames += 1
                         state.main = ui.ImageId.external(video_slot)
                         state.main_w = w
