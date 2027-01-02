@@ -130,6 +130,8 @@ pub fn rearrange(mut s: State, mut gpu: Gpu, move items: Vec<Item>, want: str) {
         }
         to.push(at)
     }
+    let fresh = s.names.len() == 0
+    let follow = fresh || selected_in_strip(s)
     let current = if s.selected < s.names.len() { s.names[s.selected].clone() } else { "" }
     let selected = if names.len() == 0 { 0 } else { std.num.min(s.selected, names.len() - 1) }
     if places.lookup(current) is .Some(place) { selected = place }
@@ -158,6 +160,8 @@ pub fn rearrange(mut s: State, mut gpu: Gpu, move items: Vec<Item>, want: str) {
     s.names = move names
     s.selected = selected
     if moved { reset_view(mut s) }
+    if follow { center_strip(mut s) } else { keep_strip(mut s) }
+    if fresh { s.strip_smooth = false }
     if places.contains(s.want) { s.want = "" }
     // Come back to the same file when a filter that hides everything is lifted.
     if places.len() == 0 && !current.is_empty() { s.want = current.clone() }

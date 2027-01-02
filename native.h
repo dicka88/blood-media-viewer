@@ -13,6 +13,8 @@ enum {
     EvScroll,  // scrolling over the grid
     EvCell,    // part of a picture on screen was drawn
     EvPoint,   // right click, in points from the top left
+    EvStrip,   // scrolling over the thumbnails
+    EvAim,     // where the pointer is as it zooms, in points from the top left
 };
 #ifdef __OBJC__
 #include "codecs/codecs.h"
@@ -38,7 +40,9 @@ uint32_t vp_window_height(void);
 // Screen pixels per point of the display the window is on.
 float vp_window_scale(void);
 uint32_t vp_resizing(void);
-// Copy, print, export, edit, wallpaper and new window for the file on screen; 0 on success.
+// Is Reduce Motion on in System Settings?
+uint32_t vp_reduce_motion(void);
+// Copy, print, export, edit, open with, wallpaper and new window for the file on screen; 0 on success.
 int32_t vp_action(uint32_t cmd, const uint8_t *path, size_t path_len, uint32_t turns);
 // Camera details of a file as "LABEL\tvalue\n" lines.
 void vp_details(const uint8_t *path, size_t path_len, uint8_t *out, size_t out_cap, uint64_t *out_len);

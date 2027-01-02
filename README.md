@@ -19,10 +19,12 @@ A small, fast photo, video and PDF viewer for macOS, written in [Blood](https://
 - **Multiple windows:** Cmd+N puts a second window beside this one, to compare two pictures
 - **Zoom:** small pictures (up to 6 megapixels) keep sharp pixel edges when enlarged; transparent ones lie on a checkerboard
 - **Video:** repeat, speed from 0.25x to 2x, step by one frame, volume
-- **Trackpad:** pinch to zoom, swipe to change file, two fingers to pan
+- **Trackpad:** pinch to zoom, swipe to change file, two fingers to pan or to turn the pages of a PDF. Zooming keeps what is under the pointer in place
+- **Thumbnail strip:** scroll over it, or drag the bar below it, to look for a file far away; the picture stays until you click a thumbnail
 - **Info panel:** dimensions, color, camera and lens data, GPS, video codecs, PDF properties
-- **File actions:** rotate, copy, move to Trash with undo, reveal in Finder, print, export, set as desktop picture, edit in Preview
+- **File actions:** rotate, copy, move to Trash with undo, reveal in Finder, print, export, set as desktop picture, edit in Preview, Open With, Open Recent
 - **Usage menu:** memory and disk use of the app and the Mac
+- **Considerate:** the display stays on during a slideshow or video, and Reduce Motion is followed
 - **Open at Login:** optional, starts hidden so the first file opens quickly
 
 | Info panel | Video |
@@ -33,9 +35,13 @@ A small, fast photo, video and PDF viewer for macOS, written in [Blood](https://
 
 ## Install
 
-Requires an **Apple silicon** Mac with macOS 15 or later. It has been tested on macOS 27 only.
+Requires macOS 15 or later, on an **Apple silicon or Intel** Mac. It has been tested on macOS 27 with Apple silicon only; the Intel half was tested there through Rosetta.
 
-1. Download `Media-Viewer-0.6.1-macos-arm64.zip` from [Releases](../../releases/latest).
+1. Download the zip for your Mac from [Releases](../../releases/latest):
+   - `Media-Viewer-0.7.0-macos-apple-silicon.zip` for M1 and later
+   - `Media-Viewer-0.7.0-macos-intel.zip` for Intel
+
+   Apple menu → **About This Mac** tells which one you have.
 2. Unzip it and move **Media Viewer** to `/Applications`.
 3. The app is signed ad hoc and **not notarized**, so macOS blocks the first launch. Open **System Settings → Privacy & Security** and click **Open Anyway**, or remove the quarantine flag:
 
@@ -81,11 +87,12 @@ You need Xcode (or the Command Line Tools) and the Blood **0.0.30** toolchain. B
 curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.30
 git clone https://github.com/dicka88/blood-media-viewer.git
 cd blood-media-viewer
-./build-app.sh            # builds "build/Media Viewer.app"
+./build-app.sh            # builds "build/Media Viewer.app" for this Mac
 ./build-app.sh --install  # also copies it to /Applications
+./build-app.sh --release  # one app for Apple silicon and one for Intel, zipped
 ```
 
-The first build also downloads FFmpeg and dav1d, checks them against fixed checksums and compiles them, which takes a few minutes and needs Python 3. They are kept in `~/Library/Caches/blood-media-viewer`.
+The first build also downloads FFmpeg and dav1d, checks them against fixed checksums and compiles them, which takes a few minutes and needs Python 3 and, for fast Intel decoders, `brew install nasm`. They are kept in `~/Library/Caches/blood-media-viewer`.
 
 Run the checks with `blood check`, `blood test` and `blood lint`.
 
@@ -112,12 +119,12 @@ Approximate figures from an M1 Pro, measured during development on builds before
 - Cold start to first picture: about 0.6–0.7 s
 - Opening a file while the app is running: about 0.35 s
 - Clean release build: 25–28 s; after a one-line change: about 1.5 s
-- App size: about 8 MB (4 MB zipped), of which 6 MB are the extra decoders. They are loaded only when a file needs them
+- App size: 8 MB for Apple silicon and 11 MB for Intel (4 and 5 MB zipped), of which 6 to 8 MB are the extra decoders. They are loaded only when a file needs them
 - Video playback (app process, M1 Pro, 4K 30 fps clips): about 5–8% CPU and 135–215 MB for HEVC and VP9; about 30% CPU and 550 MB for AV1, which this chip has no video unit for
 
 ## Limitations
 
-- macOS on Apple silicon only
+- macOS only
 - A viewer, not an editor: no annotation, cropping or PDF text selection
 - At most 100,000 files are listed; changes on some network volumes are not noticed
 - HDR pictures are shown in standard range. Subtitles and a choice of sound track are missing

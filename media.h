@@ -6,6 +6,10 @@
 
 void vp_photo_request(const uint8_t *path, size_t path_len, uint64_t key,
                       uint32_t max_dim, uint32_t mode, uint32_t page, uint32_t turns);
+// Takes a request back if its decode has not begun; returns 1 if so, and then no
+// result comes.
+uint32_t vp_photo_cancel(uint64_t key);
+void vp_photo_cancel_all(void);
 int32_t vp_photo_take(uint64_t *key, uint32_t *w, uint32_t *h, uint32_t *source_w,
                       uint32_t *source_h, uint32_t *pages, uint64_t *buffer);
 void vp_release(uint64_t buffer);

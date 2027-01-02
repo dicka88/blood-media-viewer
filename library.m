@@ -283,8 +283,22 @@ int32_t vp_undo(uint8_t *path, size_t path_cap, uint64_t *path_len) {
     return back ? back : -1;
 }
 
+BOOL vp_can_take_back(void) { return g_undo.count > 0; }
+
 // Folder and file name in turn, the latest folder last.
 static NSString *const VpPlaces = @"places";
+
+NSArray<NSString *> *vp_recent_folders(void) {
+    NSArray<NSString *> *places = [NSUserDefaults.standardUserDefaults stringArrayForKey:VpPlaces];
+    NSMutableArray<NSString *> *found = [NSMutableArray array];
+    for (NSUInteger i = places.count / 2; i-- > 0 && found.count < 10;) {
+        NSString *folder = places[i * 2];
+        if (![folder isEqualToString:g_folder] && [NSFileManager.defaultManager fileExistsAtPath:folder]) [found addObject:folder];
+    }
+    return found;
+}
+
+void vp_forget_folders(void) { [NSUserDefaults.standardUserDefaults removeObjectForKey:VpPlaces]; }
 
 void vp_remember(const uint8_t *folder, size_t folder_len, const uint8_t *name, size_t name_len) {
     NSString *at = vp_string(folder, folder_len), *file = vp_string(name, name_len);

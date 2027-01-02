@@ -8,6 +8,7 @@
 #import <PDFKit/PDFKit.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #include "native.h"
+#include "library.h"
 
 // Wakes the toolkit's event loop so queued input is handled at once.
 extern uint64_t blood_ui_post_event(uint64_t host, uint64_t kind, uint64_t mods, int64_t a, int64_t b);
@@ -20,7 +21,7 @@ enum {
     CmdSeekBack, CmdSeekForward, CmdPrint, CmdExport, CmdEdit, CmdWallpaper, CmdHidden,
     CmdImmerse, CmdThumbs, CmdPlayFull, CmdNewWindow, CmdGrid, CmdSubfolders, CmdLoop, CmdReverse,
     CmdSortName = 60, CmdSortDate, CmdSortSize, CmdSlower, CmdFaster, CmdStepBack, CmdStepForward,
-    CmdQuieter, CmdLouder, CmdMoveShown, CmdCopyShown,
+    CmdQuieter, CmdLouder, CmdMoveShown, CmdCopyShown, CmdOpenWith,
     CmdRate = 80,    // plus 0 to 5 stars
     CmdFilter = 90,  // plus 0 for all, 1 to 5 for at least that many stars, 6 for unrated
 };
@@ -47,9 +48,37 @@ static NSToolbar *g_toolbar;
 static uint32_t g_flags;
 enum { FlagHas = 1, FlagSlideshow = 2, FlagInfo = 4, FlagImmersive = 8, FlagBars = 16, FlagAutohide = 32,
        FlagSubfolders = 64, FlagGrid = 128, FlagReverse = 256, FlagLoop = 512 };
-// Above them: two bits for the sort order, then three for the filter.
+// Above them: two bits for the sort order, three for the filter, and then these.
+enum { FlagPages = 1 << 15, FlagVideo = 1 << 16, FlagPlaying = 1 << 17 };
 static uint32_t vp_sort_order(void) { return g_flags >> 10 & 3; }
 static uint32_t vp_filter(void) { return g_flags >> 12 & 7; }
+
+// The type of the file on screen, whose name is the window's title.
+static UTType *vp_shown_type(void) {
+    return g_flags & FlagHas ? [UTType typeWithFilenameExtension:g_window.title.pathExtension] : nil;
+}
+
+// Does this command do anything now? Menus and toolbar dim the ones that do not.
+static BOOL vp_can(uint32_t c) {
+    BOOL has = (g_flags & FlagHas) != 0, video = (g_flags & FlagVideo) != 0, grid = (g_flags & FlagGrid) != 0;
+    switch (c) {
+        case CmdOpen: case CmdNewWindow: case CmdHelp: case CmdSubfolders: case CmdLoop: case CmdReverse: case CmdThumbs:
+            return YES;
+        case CmdUndo:
+            return vp_can_take_back();
+        case CmdPlay: case CmdSlower: case CmdFaster: case CmdStepBack: case CmdStepForward: case CmdQuieter: case CmdLouder: case CmdMute:
+            return video && !grid;
+        case CmdRotateLeft: case CmdRotateRight:
+            return has && !video && !grid;
+        case CmdZoomIn: case CmdZoomOut: case CmdActual: case CmdFit: case CmdInfo:
+            return has && !grid;
+        case CmdExport: case CmdWallpaper:
+            return [vp_shown_type() conformsToType:UTTypeImage];
+        case CmdPrint:
+            return [vp_shown_type() conformsToType:UTTypeImage] || [vp_shown_type() conformsToType:UTTypePDF];
+    }
+    return has || (c >= CmdSortName && c <= CmdSortSize) || (c >= CmdFilter && c <= CmdFilter + 6);
+}
 
 // The toolkit's own backdrop call (its GlassKnobs): real system glass behind the window.
 typedef struct { float glass, frost, tint, radius; uint32_t rgb, style, appearance; } VpGlass;
@@ -105,6 +134,9 @@ __attribute__((constructor)) static void vp_install_open_handler(void) {
 }
 @end
 
+// The app picked from "Open With".
+static NSURL *g_open_with;
+
 // "Open at Login" is a launch agent that starts the app hidden, so that the
 // first file of the day opens as quickly as the rest.
 static NSString *vp_login_agent(void) {
@@ -121,16 +153,17 @@ static BOOL vp_started_in_background(void) {
 @implementation VpMenuTarget
 - (BOOL)validateMenuItem:(NSMenuItem *)item {
     uint32_t c = (uint32_t)item.tag;
+    // Or a plain "1" typed in a panel would rate the picture behind it.
+    if (c && (g_window.attachedSheet || NSApp.modalWindow || (NSApp.keyWindow && NSApp.keyWindow != g_window))) return NO;
     BOOL on = (c == CmdThumbs && (g_flags & FlagAutohide)) || (c == CmdSubfolders && (g_flags & FlagSubfolders)) ||
               (c == CmdGrid && (g_flags & FlagGrid)) || (c == CmdReverse && (g_flags & FlagReverse)) ||
               (c == CmdLoop && (g_flags & FlagLoop)) ||
               (c >= CmdSortName && c <= CmdSortSize && c - CmdSortName == vp_sort_order()) ||
               (c >= CmdFilter && c <= CmdFilter + 6 && c - CmdFilter == vp_filter());
     if (c) item.state = on ? NSControlStateValueOn : NSControlStateValueOff;
-    return YES;
+    return !c || vp_can(c);
 }
 - (void)run:(NSMenuItem *)item { vp_push((uint32_t)item.tag, 0, 0, nil); }
-- (void)fullscreen:(id)sender { [g_window toggleFullScreen:nil]; }
 - (void)close:(id)sender { [g_window performClose:nil]; }
 - (void)tool:(NSToolbarItem *)item { vp_push((uint32_t)item.tag, 0, 0, nil); }
 - (void)about:(id)sender {
@@ -169,8 +202,50 @@ static BOOL vp_started_in_background(void) {
     item.state = [files fileExistsAtPath:path] ? NSControlStateValueOn : NSControlStateValueOff;
     if (error) [NSApp presentError:error];
 }
+- (void)recent:(NSMenuItem *)item { vp_push(EvOpenPath, 0, 0, item.representedObject); }
+- (void)forget:(id)sender { vp_forget_folders(); }
+- (void)openWith:(NSMenuItem *)item {
+    g_open_with = item.representedObject;
+    vp_push(CmdOpenWith, 0, 0, nil);
+}
 @end
 static VpMenuTarget *g_target;
+
+// "Open Recent" and "Open With", filled each time they open.
+@interface VpOpenMenus : NSObject <NSMenuDelegate>
+@end
+@implementation VpOpenMenus
+- (void)menuNeedsUpdate:(NSMenu *)menu {
+    [menu removeAllItems];
+    if ([menu.title isEqualToString:@"Open Recent"]) {
+        for (NSString *folder in vp_recent_folders()) {
+            NSMenuItem *item = [menu addItemWithTitle:folder.lastPathComponent action:@selector(recent:) keyEquivalent:@""];
+            item.toolTip = folder.stringByAbbreviatingWithTildeInPath;
+            [self fill:item with:folder icon:folder];
+        }
+        if (menu.numberOfItems) [menu addItem:NSMenuItem.separatorItem];
+        NSMenuItem *clear = [menu addItemWithTitle:@"Clear Menu" action:menu.numberOfItems ? @selector(forget:) : nil keyEquivalent:@""];
+        clear.target = g_target;
+        return;
+    }
+    UTType *type = vp_shown_type();
+    if (!type) return;
+    for (NSURL *app in [NSWorkspace.sharedWorkspace URLsForApplicationsToOpenContentType:type]) {
+        if ([[NSBundle bundleWithURL:app].bundleIdentifier isEqualToString:NSBundle.mainBundle.bundleIdentifier]) continue;
+        NSString *name = [NSFileManager.defaultManager displayNameAtPath:app.path];
+        // Two copies of one app would look the same.
+        if ([menu indexOfItemWithTitle:name] >= 0) continue;
+        [self fill:[menu addItemWithTitle:name action:@selector(openWith:) keyEquivalent:@""] with:app icon:app.path];
+    }
+}
+- (void)fill:(NSMenuItem *)item with:(id)object icon:(NSString *)path {
+    item.target = g_target;
+    item.representedObject = object;
+    item.image = [NSWorkspace.sharedWorkspace iconForFile:path];
+    item.image.size = NSMakeSize(16, 16);
+}
+@end
+static VpOpenMenus *g_open_menus;
 
 static NSMenuItem *vp_item(NSMenu *menu, NSString *title, uint32_t cmd, NSString *key,
                            NSEventModifierFlags mods) {
@@ -252,21 +327,24 @@ static void vp_fill_view_menu(NSMenu *m) {
     vp_item(m, @"Auto-hide Thumbnails", CmdThumbs, @"t", 0);
     vp_item(m, @"Show Info", CmdInfo, @"i", cmd);
     vp_item(m, @"Slideshow", CmdSlideshow, @"s", 0);
-    NSMenuItem *full = [m addItemWithTitle:@"Toggle Full Screen" action:@selector(fullscreen:) keyEquivalent:@"f"];
+    // AppKit knows this item and names it "Enter" or "Exit" itself.
+    NSMenuItem *full = [m addItemWithTitle:@"Enter Full Screen" action:@selector(toggleFullScreen:) keyEquivalent:@"f"];
     full.keyEquivalentModifierMask = cmd | NSEventModifierFlagControl;
-    full.target = g_target;
 }
 
 static void vp_fill_file_menu(NSMenu *m) {
     NSEventModifierFlags cmd = NSEventModifierFlagCommand;
     vp_item(m, @"New Window", CmdNewWindow, @"n", cmd);
     vp_item(m, @"Open…", CmdOpen, @"o", cmd);
+    if (!g_open_menus) g_open_menus = [VpOpenMenus new];
+    vp_submenu(m, @"Open Recent").delegate = g_open_menus;
     NSMenuItem *close = [m addItemWithTitle:@"Close Window" action:@selector(close:) keyEquivalent:@"w"];
     close.target = g_target;
     [m addItem:NSMenuItem.separatorItem];
     vp_item(m, @"Copy File", CmdCopy, @"c", cmd);
     vp_item(m, @"Reveal in Finder", CmdReveal, @"r", cmd | NSEventModifierFlagShift);
     vp_item(m, @"Edit in Preview", CmdEdit, @"e", cmd);
+    vp_submenu(m, @"Open With").delegate = g_open_menus;
     vp_item(m, @"Export As…", CmdExport, @"e", cmd | NSEventModifierFlagShift);
     vp_item(m, @"Print…", CmdPrint, @"p", cmd);
     vp_item(m, @"Set as Desktop Picture", CmdWallpaper, @"", 0);
@@ -326,18 +404,38 @@ static const VpTool g_tools[] = {
 static VpToolbar *g_toolbar_owner;
 
 static void vp_sync_toolbar(void) {
+    // This runs for each zoom step, so only what differs is touched.
+    static NSMutableDictionary<NSString *, NSString *> *symbols;
+    if (!symbols) symbols = [NSMutableDictionary dictionary];
     for (NSToolbarItem *item in g_toolbar.items) {
         uint32_t c = (uint32_t)item.tag;
         if (!c) continue;
-        item.enabled = c == CmdOpen || c == CmdHelp || (g_flags & FlagHas);
+        if (item.enabled != vp_can(c)) item.enabled = vp_can(c);
         NSString *symbol = nil;
         if (c == CmdSlideshow) symbol = g_flags & FlagSlideshow ? @"pause.rectangle" : @"play.rectangle";
         if (c == CmdGrid) symbol = g_flags & FlagGrid ? @"photo" : @"square.grid.3x3";
         if (c == CmdInfo) symbol = g_flags & FlagInfo ? @"info.circle.fill" : @"info.circle";
         if (c == CmdThumbs) symbol = g_flags & FlagAutohide ? @"rectangle" : @"rectangle.bottomthird.inset.filled";
-        if (symbol) item.image = [NSImage imageWithSystemSymbolName:symbol accessibilityDescription:item.label];
+        if (!symbol || [symbols[item.itemIdentifier] isEqualToString:symbol]) continue;
+        symbols[item.itemIdentifier] = symbol;
+        item.image = [NSImage imageWithSystemSymbolName:symbol accessibilityDescription:item.label];
     }
-    g_toolbar.visible = !(g_flags & FlagImmersive) || (g_flags & FlagBars);
+    BOOL visible = !(g_flags & FlagImmersive) || (g_flags & FlagBars);
+    if (g_toolbar.visible != visible) g_toolbar.visible = visible;
+}
+
+// The display stays on during a slideshow and while a video plays.
+static void vp_keep_awake(void) {
+    static id<NSObject> awake;
+    BOOL want = (g_flags & FlagSlideshow) || ((g_flags & FlagVideo) && (g_flags & FlagPlaying));
+    if (want == (awake != nil)) return;
+    if (want) {
+        awake = [NSProcessInfo.processInfo beginActivityWithOptions:NSActivityUserInitiated | NSActivityIdleDisplaySleepDisabled
+                                                             reason:@"Showing a slideshow or video"];
+    } else {
+        [NSProcessInfo.processInfo endActivity:awake];
+        awake = nil;
+    }
 }
 
 static NSString *vp_bytes(long long n, NSByteCountFormatterCountStyle style) {
@@ -417,9 +515,10 @@ static VpUsage *g_usage;
 static void vp_build_menus(void) {
     NSMenu *bar = NSApp.mainMenu;
     if (!bar) return;
-    // The toolkit's Edit menu is for text fields, which this app has none of.
+    // The toolkit's Edit menu is for text fields, which this app has none of, and
+    // the View menu below takes the place of its own.
     for (NSInteger i = bar.numberOfItems - 1; i >= 1; i--) {
-        if ([[bar itemAtIndex:i].submenu.title isEqualToString:@"Edit"]) [bar removeItemAtIndex:i];
+        if ([@[ @"Edit", @"View" ] containsObject:[bar itemAtIndex:i].submenu.title]) [bar removeItemAtIndex:i];
     }
     NSMenu *app = bar.numberOfItems ? [bar itemAtIndex:0].submenu : nil;
     if (app) {
@@ -521,6 +620,17 @@ static uint32_t vp_key_command(NSEvent *e) {
     return 0;
 }
 
+// Commands that go on while their key is held. The others act once: a held
+// Cmd+Delete must not empty the folder, nor F flicker in and out of full screen.
+static BOOL vp_repeats(uint32_t c) {
+    switch (c) {
+        case CmdPrev: case CmdNext: case CmdUp: case CmdDown: case CmdZoomIn: case CmdZoomOut: case CmdSeekBack: case CmdSeekForward:
+        case CmdStepBack: case CmdStepForward: case CmdQuieter: case CmdLouder:
+            return YES;
+    }
+    return NO;
+}
+
 static BOOL vp_window_key(NSEvent *e) {
     NSEventModifierFlags m = e.modifierFlags;
     if (!(m & NSEventModifierFlagCommand)) return NO;
@@ -529,10 +639,11 @@ static BOOL vp_window_key(NSEvent *e) {
     void (^action)(void) = nil;
     if (c == 'w') action = ^{ [g_window performClose:nil]; };
     else if (c == 'm') action = ^{ [g_window miniaturize:nil]; };
+    else if (c == 'h' && (m & NSEventModifierFlagOption)) action = ^{ [NSApp hideOtherApplications:nil]; };
     else if (c == 'h') action = ^{ [NSApp hide:nil]; };
     else if (c == 'f' && (m & NSEventModifierFlagControl)) action = ^{ [g_window toggleFullScreen:nil]; };
     if (!action) return NO;
-    dispatch_async(dispatch_get_main_queue(), action);
+    if (!e.isARepeat) dispatch_async(dispatch_get_main_queue(), action);
     return YES;
 }
 
@@ -677,8 +788,30 @@ static BOOL vp_over_stage(NSEvent *e) {
     return e.locationInWindow.y > g_bottom && e.locationInWindow.y < h - g_top;
 }
 
+// Scrolling over the thumbnails moves only them. A swipe belongs to where it
+// began, also while it glides on after the fingers have left.
+static BOOL vp_scroll_strip(NSEvent *e) {
+    static BOOL held;
+    const CGFloat height = 92; // STRIP_H in view.blood
+    BOOL over = g_bottom >= height && e.locationInWindow.y < height;
+    BOOL precise = e.hasPreciseScrollingDeltas;
+    if (e.phase & (NSEventPhaseMayBegin | NSEventPhaseBegan)) held = over;
+    BOOL swipe = e.phase != NSEventPhaseNone || e.momentumPhase != NSEventPhaseNone;
+    if (!(swipe ? held : over)) return NO;
+    // Up and down count too, for a plain wheel.
+    CGFloat dx = e.scrollingDeltaX, dy = e.scrollingDeltaY;
+    CGFloat by = fabs(dx) >= fabs(dy) ? dx : dy;
+    if (by != 0) vp_push(EvStrip, (float)(precise ? by : by * 60), 0, nil);
+    return YES;
+}
+
+// Zooming keeps what is under the pointer in place.
+static void vp_aim(NSEvent *e) {
+    vp_push(EvAim, (float)e.locationInWindow.x, (float)(g_window.contentView.bounds.size.height - e.locationInWindow.y), nil);
+}
+
 static void vp_scroll(NSEvent *e) {
-    static CGFloat travelled;
+    static CGFloat travelled, turned;
     static BOOL fired;
     BOOL precise = e.hasPreciseScrollingDeltas;
     CGFloat dx = e.scrollingDeltaX, dy = e.scrollingDeltaY;
@@ -687,20 +820,31 @@ static void vp_scroll(NSEvent *e) {
         return;
     }
     if (e.modifierFlags & NSEventModifierFlagCommand) {
+        vp_aim(e);
         vp_push(EvWheelZoom, 0, (float)(precise ? dy / 200.0 : dy / 10.0), nil);
     } else if (g_zoomed) {
         CGFloat unit = precise ? 1.0 : 16.0;
         vp_push(EvPan, (float)(dx * unit), (float)(dy * unit), nil);
     } else if (!precise) {
-        // A wheel notch steps one item.
-        if (dy != 0 || dx != 0) vp_push((dy + dx) > 0 ? CmdPrev : CmdNext, 0, 0, nil);
+        // A wheel notch steps one item, or one page of a PDF.
+        if (dy != 0 || dx != 0) vp_push((dy + dx) > 0 ? CmdUp : CmdDown, 0, 0, nil);
     } else {
         // One horizontal two-finger swipe steps one item; momentum is ignored.
+        // Up and down turn the pages of a PDF, more of them the further it goes.
         if (e.phase == NSEventPhaseBegan) {
-            travelled = 0;
+            travelled = turned = 0;
             fired = NO;
         }
-        if (e.momentumPhase != NSEventPhaseNone || fired || fabs(dx) < fabs(dy)) return;
+        if (e.momentumPhase != NSEventPhaseNone || fired) return;
+        if (fabs(dx) < fabs(dy)) {
+            if (!(g_flags & FlagPages)) return;
+            turned += dy;
+            if (fabs(turned) > 60) {
+                vp_push(turned > 0 ? CmdUp : CmdDown, 0, 0, nil);
+                turned = 0;
+            }
+            return;
+        }
         travelled += dx;
         if (fabs(travelled) > 50) {
             fired = YES;
@@ -717,10 +861,11 @@ static NSEvent *vp_monitor(NSEvent *e) {
             uint32_t cmd = vp_key_command(e);
             // Window shortcuts: the toolkit's key path does not reach the menu bar.
             if (!cmd) return vp_window_key(e) ? nil : e;
-            vp_push(cmd, 0, 0, nil);
+            if (!e.isARepeat || vp_repeats(cmd)) vp_push(cmd, 0, 0, nil);
             return nil;
         }
         case NSEventTypeScrollWheel:
+            if (vp_scroll_strip(e)) return nil;
             // The info panel scrolls by itself.
             if (g_right > 0 && e.locationInWindow.x > g_window.contentView.bounds.size.width - g_right) return e;
             vp_scroll(e);
@@ -730,9 +875,11 @@ static NSEvent *vp_monitor(NSEvent *e) {
             vp_pointer(YES, e.locationInWindow.y < 140);
             return e;
         case NSEventTypeMagnify:
+            vp_aim(e);
             vp_push(EvPinch, (float)e.magnification, 0, nil);
             return nil;
         case NSEventTypeSmartMagnify:
+            vp_aim(e);
             vp_push(EvSmartZoom, 0, 0, nil);
             return nil;
         case NSEventTypeSwipe:
@@ -869,6 +1016,8 @@ int32_t vp_app_event(uint32_t *kind, float *x, float *y, uint8_t *path, size_t p
 
 uint32_t vp_resizing(void) { return g_edges != 0 || g_animation != nil; }
 
+uint32_t vp_reduce_motion(void) { return NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion; }
+
 uint32_t vp_window_width(void) { return (uint32_t)g_window.contentView.bounds.size.width; }
 
 uint32_t vp_window_height(void) { return (uint32_t)g_window.contentView.bounds.size.height; }
@@ -895,6 +1044,7 @@ void vp_app_state(uint32_t zoomed, const uint8_t *title, size_t title_len, const
     if (t && g_window) g_window.title = t;
     if (sub && g_window) g_window.subtitle = sub;
     vp_sync_toolbar();
+    vp_keep_awake();
 }
 
 static NSURL *vp_file(const uint8_t *path, size_t len) {
@@ -904,13 +1054,26 @@ static NSURL *vp_file(const uint8_t *path, size_t len) {
 
 static UTType *vp_type(NSURL *url) { return [UTType typeWithFilenameExtension:url.pathExtension]; }
 
+// Makes the picture's pixels only when something is pasted that asks for them, as
+// they take a second and hundreds of megabytes for a large photo.
+@interface VpPixels : NSObject <NSPasteboardItemDataProvider>
+@property NSURL *url;
+@end
+@implementation VpPixels
+- (void)pasteboard:(NSPasteboard *)board item:(NSPasteboardItem *)item provideDataForType:(NSPasteboardType)type {
+    NSData *tiff = [[[NSImage alloc] initWithContentsOfURL:self.url] TIFFRepresentation];
+    if (tiff) [item setData:tiff forType:type];
+}
+@end
+
 // One pasteboard item: Finder pastes the file, editors and chats paste the picture.
 static BOOL vp_copy(NSURL *url) {
     NSPasteboardItem *item = [NSPasteboardItem new];
     [item setString:url.absoluteString forType:NSPasteboardTypeFileURL];
     if ([vp_type(url) conformsToType:UTTypeImage]) {
-        NSData *tiff = [[[NSImage alloc] initWithContentsOfURL:url] TIFFRepresentation];
-        if (tiff) [item setData:tiff forType:NSPasteboardTypeTIFF];
+        VpPixels *pixels = [VpPixels new];
+        pixels.url = url;
+        [item setDataProvider:pixels forTypes:@[ NSPasteboardTypeTIFF ]];
     }
     [NSPasteboard.generalPasteboard clearContents];
     return [NSPasteboard.generalPasteboard writeObjects:@[ item ]];
@@ -989,6 +1152,11 @@ int32_t vp_action(uint32_t cmd, const uint8_t *path, size_t path_len, uint32_t t
                                     configuration:[NSWorkspaceOpenConfiguration configuration] completionHandler:nil];
             return 0;
         }
+        case CmdOpenWith:
+            if (!g_open_with) return -1;
+            [NSWorkspace.sharedWorkspace openURLs:@[ url ] withApplicationAtURL:g_open_with
+                                    configuration:[NSWorkspaceOpenConfiguration configuration] completionHandler:nil];
+            return 0;
         case CmdPrint: {
             if (!image && ![vp_type(url) conformsToType:UTTypePDF]) return -1;
             // Sheets must not start from inside the event read.

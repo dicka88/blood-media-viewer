@@ -13,6 +13,8 @@ pub enum Msg {
     Pick { at: u64 }
     Seek { ms: u32 }
     Volume { percent: u32 }
+    /// The pointer on the scroll bar under the thumbnails, `track` points long.
+    StripBar { x: f32, track: f32, start: bool }
     /// A click on the grid.
     Open { at: u64 }
     Clicked
@@ -74,6 +76,8 @@ pub const EV_SAY: u32 = 49
 pub const EV_SCROLL: u32 = 50
 pub const EV_CELL: u32 = 51
 pub const EV_POINT: u32 = 52
+pub const EV_STRIP: u32 = 53
+pub const EV_AIM: u32 = 54
 pub const CMD_SORT_NAME: u32 = 60
 pub const CMD_SORT_DATE: u32 = 61
 pub const CMD_SORT_SIZE: u32 = 62
@@ -85,6 +89,7 @@ pub const CMD_QUIETER: u32 = 67
 pub const CMD_LOUDER: u32 = 68
 pub const CMD_MOVE_SHOWN: u32 = 69
 pub const CMD_COPY_SHOWN: u32 = 70
+pub const CMD_OPEN_WITH: u32 = 71
 /// Plus 0 to 5 stars.
 pub const CMD_RATE: u32 = 80
 /// Plus a filter, as in library.blood.
@@ -187,6 +192,9 @@ pub struct State {
     pub pan_x: f32
     pub pan_y: f32
     /// Spring the next zoom change (keys), or follow the fingers (pinch).
+    /// Where the pointer is during a pinch, in points from the top left of the window.
+    pub aim_x: f32
+    pub aim_y: f32
     pub smooth_zoom: bool
     /// Clockwise quarter turns, view only; the file is not changed.
     pub turns: u32
@@ -215,6 +223,12 @@ pub struct State {
     pub fullscreen: bool
     /// How many thumbnails fit across the window.
     pub strip: u64
+    /// The first of them, in thumbnails from the start of the folder; see strip.blood.
+    pub strip_at: f32
+    /// Glide to it, or follow the fingers.
+    pub strip_smooth: bool
+    /// Where the knob of the scroll bar is held, from its left edge.
+    pub strip_grab: f32
     pub help_open: bool
     pub slideshow: bool
     pub pos_ms: u32
@@ -237,8 +251,8 @@ pub fn State.new() -> State {
         folder: "", all: [], names: [], which: [], sort: SORT_NAME, reverse: false, filter: FILTER_ALL, subfolders: false, want: "",
         grid: false, grid_y: 0.0, cells: Map.new(), cell_cols: 0, win_w: 1180.0, win_h: 800.0, selected: 0, thumbs: Map.new(), photos: Map.new(),
         main: ui.ImageId.none(), main_w: 0, main_h: 0, source_w: 0, source_h: 0, enlarge: false, scale: 2.0, is_video: false,
-        stage_x: 0.0, stage_y: 52.0, video_native: false, stage_w: 1076.0, stage_h: 560.0, box_w: 2304, box_h: 1536, zoom: 1.0, pan_x: 0.5, pan_y: 0.5, smooth_zoom: true,
-        turns: 0, page: 0, pages: 0, shown_count: 0, heading: 0.0, travel: 0.0, before: no_shot(), fades: false, details: "", info_open: false, immersive: false, pointer_active: false, pointer_low: false, autohide: false, fullscreen: false, strip: 15, help_open: false, slideshow: false,
+        stage_x: 0.0, stage_y: 52.0, video_native: false, stage_w: 1076.0, stage_h: 560.0, box_w: 2304, box_h: 1536, zoom: 1.0, pan_x: 0.5, pan_y: 0.5, aim_x: 0.0, aim_y: 0.0, smooth_zoom: true,
+        turns: 0, page: 0, pages: 0, shown_count: 0, heading: 0.0, travel: 0.0, before: no_shot(), fades: false, details: "", info_open: false, immersive: false, pointer_active: false, pointer_low: false, autohide: false, fullscreen: false, strip: 15, strip_at: 0.0, strip_smooth: false, strip_grab: 0.0, help_open: false, slideshow: false,
         pos_ms: 0, dur_ms: 0, playing: false, muted: false, animated: false, repeat: true, speed: 100, volume: 100, toast: "", toast_id: 0, wants: Wants {},
     }
 }
@@ -424,7 +438,9 @@ pub fn scaled(s: State) -> bool { zoomed(s) || s.zoom < 0.999 }
 
 fn set_zoom(mut s: State, to: f32, smooth: bool) {
     // Only a picture whose actual size is smaller than the fitted one goes below it.
-    s.zoom = std.num.clamp(to, std.num.min(actual_zoom(s), 1.0), MAX_ZOOM)
+    let actual = actual_zoom(s)
+    // A long panorama is far more than MAX_ZOOM from its actual size.
+    s.zoom = std.num.clamp(to, std.num.min(actual, 1.0), std.num.max(actual * 2.0, MAX_ZOOM))
     s.smooth_zoom = smooth
     if !zoomed(s) {
         s.pan_x = 0.5
@@ -433,9 +449,46 @@ fn set_zoom(mut s: State, to: f32, smooth: bool) {
 }
 
 /// Moves the zoomed picture by screen points.
+/// Where a zoomed picture is anchored so that what lies under `at` stays there.
+/// Both are measured along the picture as it is when it fits, from 0 to 1.
+fn hold(pan: f32, at: f32, from: f32, to: f32) -> f32 {
+    let under = pan + (at - pan) / from
+    std.num.clamp((under * to - at) / (to - 1.0), 0.0, 1.0)
+}
+
+/// Zooms around the point `x`, `y` of the fitted picture.
+fn zoom_around(mut s: State, to: f32, x: f32, y: f32, smooth: bool) {
+    let from = s.zoom
+    let (pan_x, pan_y) = (s.pan_x, s.pan_y)
+    set_zoom(mut s, to, smooth)
+    if !zoomed(s) { return }
+    s.pan_x = hold(pan_x, x, from, s.zoom)
+    s.pan_y = hold(pan_y, y, from, s.zoom)
+}
+
+/// Zooms around the middle of the screen, for keys and buttons.
+fn zoom_middle(mut s: State, to: f32) { zoom_around(mut s, to, 0.5, 0.5, true) }
+
+/// Zooms around the pointer, for the trackpad and the mouse.
+fn zoom_at_aim(mut s: State, to: f32, smooth: bool) {
+    let size = shown_size(s, fit_width(s), s.stage_h)
+    if size.w <= 0.0 || size.h <= 0.0 { return }
+    let x = (s.aim_x - s.stage_x - s.stage_w / 2.0) / size.w + 0.5
+    let y = (s.aim_y - s.stage_y - s.stage_h / 2.0) / size.h + 0.5
+    zoom_around(mut s, to, std.num.clamp(x, 0.0, 1.0), std.num.clamp(y, 0.0, 1.0), smooth)
+}
+
+/// Room the picture is fitted into. The arrows beside it go when it is zoomed, but
+/// it keeps its size, or it would jump as a pinch begins.
+pub fn fit_width(s: State) -> f32 {
+    if zoomed(s) && has_arrows(s) { std.num.max(s.stage_w - EDGE_W * 2.0, 1.0) } else { s.stage_w }
+}
+
+pub fn has_arrows(s: State) -> bool { s.names.len() > 1 && !s.immersive }
+
 pub fn pan_by(mut s: State, dx: f32, dy: f32) {
     if !zoomed(s) { return }
-    let size = shown_size(s, s.stage_w, s.stage_h)
+    let size = shown_size(s, fit_width(s), s.stage_h)
     if size.w <= 0.0 || size.h <= 0.0 { return }
     let reach = s.zoom - 1.0
     s.pan_x = std.num.clamp(s.pan_x - dx / (reach * size.w), 0.0, 1.0)
@@ -455,6 +508,7 @@ fn select(mut s: State, at: u64) {
     s.heading = if s.grid { 0.0 } else if at > s.selected { 1.0 } else { -1.0 }
     s.selected = at
     reset_view(mut s)
+    center_strip(mut s)
 }
 
 fn step(mut s: State, forward: bool) {
@@ -480,7 +534,7 @@ fn turn(mut s: State, forward: bool) {
 
 /// Scale that shows one file pixel per screen pixel.
 fn actual_zoom(s: State) -> f32 {
-    let size = shown_size(s, s.stage_w, s.stage_h)
+    let size = shown_size(s, fit_width(s), s.stage_h)
     if size.w <= 0.0 || s.source_w == 0 { return 1.0 }
     // A PDF page is measured at two pixels per point on any display.
     let scale = if s.pages > 0 { 2.0 } else { s.scale }
@@ -549,9 +603,9 @@ pub fn command(mut s: State, cmd: u32) {
         CMD_DOWN => turn(mut s, true)
         CMD_FIRST => select(mut s, 0)
         CMD_LAST => if s.names.len() > 0 { select(mut s, s.names.len() - 1) }
-        CMD_ZOOM_IN => set_zoom(mut s, s.zoom * 1.4, true)
-        CMD_ZOOM_OUT => set_zoom(mut s, s.zoom / 1.4, true)
-        CMD_ACTUAL => set_zoom(mut s, actual_zoom(s), true)
+        CMD_ZOOM_IN => zoom_middle(mut s, s.zoom * 1.4)
+        CMD_ZOOM_OUT => zoom_middle(mut s, s.zoom / 1.4)
+        CMD_ACTUAL => zoom_middle(mut s, actual_zoom(s))
         CMD_FIT => set_zoom(mut s, 1.0, true)
         CMD_ROTATE_LEFT => if !s.is_video { s.turns = (s.turns + 3) % 4 }
         CMD_ROTATE_RIGHT => if !s.is_video { s.turns = (s.turns + 1) % 4 }
@@ -572,7 +626,7 @@ pub fn command(mut s: State, cmd: u32) {
             if !s.playing { s.wants.play = true }
             immerse(mut s)
         }
-        CMD_COPY | CMD_PRINT | CMD_EXPORT | CMD_EDIT | CMD_WALLPAPER | CMD_NEW_WINDOW => s.wants.native = cmd
+        CMD_COPY | CMD_PRINT | CMD_EXPORT | CMD_EDIT | CMD_WALLPAPER | CMD_NEW_WINDOW | CMD_OPEN_WITH => s.wants.native = cmd
         CMD_GRID => open_grid(mut s)
         CMD_SORT_NAME => sort_by(mut s, SORT_NAME)
         CMD_SORT_DATE => sort_by(mut s, SORT_DATE)
@@ -628,14 +682,19 @@ pub fn gesture(mut s: State, kind: u32, x: f32, y: f32) {
             s.grid_y -= y
             keep_grid(mut s)
         }
+        EV_STRIP => scroll_strip(mut s, x)
         EV_POINT => if s.grid {
             if grid_at(s, x, y) is .Some(at) { select(mut s, at) }
         }
         // The textures were already filled in; the window only has to be drawn again.
         EV_CELL => {}
-        EV_PINCH => set_zoom(mut s, s.zoom * (1.0 + x), false)
-        EV_WHEEL_ZOOM => set_zoom(mut s, s.zoom * (1.0 + std.num.clamp(y, -0.5, 0.5)), false)
-        EV_SMART_ZOOM => set_zoom(mut s, if zoomed(s) { 1.0 } else { 2.5 }, true)
+        EV_AIM => {
+            s.aim_x = x
+            s.aim_y = y
+        }
+        EV_PINCH => zoom_at_aim(mut s, s.zoom * (1.0 + x), false)
+        EV_WHEEL_ZOOM => zoom_at_aim(mut s, s.zoom * (1.0 + std.num.clamp(y, -0.5, 0.5)), false)
+        EV_SMART_ZOOM => zoom_at_aim(mut s, if zoomed(s) { 1.0 } else { 2.5 }, true)
         EV_PAN => pan_by(mut s, x, y)
         // Follow the window edge without easing.
         EV_RESIZE => s.smooth_zoom = false
@@ -658,7 +717,8 @@ pub fn gesture(mut s: State, kind: u32, x: f32, y: f32) {
 fn update(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
     match msg {
         .Run { cmd } => command(mut s, cmd)
-        .Pick { at } => if at < s.names.len() { select(mut s, at) }
+        .Pick { at } => if at < s.names.len() { pick(mut s, at) }
+        .StripBar { x, track, start } => drag_strip(mut s, x, track, start)
         .Seek { ms } => s.wants.seek = .Some(ms)
         .Volume { percent } => {
             s.volume = percent
@@ -672,7 +732,9 @@ fn update(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
         // A double click also goes full screen (native.m); its two clicks cancel out here.
         .Clicked => if s.is_video { s.wants.play = true }
         // A video is left to play until it is about to loop.
-        .SlideTick => if s.slideshow && (!s.is_video || s.pos_ms.to_i64() + SLIDE_MS >= s.dur_ms.to_i64()) { step(mut s, true) }
+        .SlideTick => if s.slideshow && (!s.is_video || s.pos_ms.to_i64() + SLIDE_MS >= s.dur_ms.to_i64()) {
+            step_slideshow(mut s)
+        }
         .Tick => {}
         .ToastDone { id } => if id == s.toast_id { s.toast = "" }
     }
@@ -862,6 +924,44 @@ test "zoom is bounded and pan stays on the picture" {
     assert s.pan_x == 0.0 && s.pan_y == 1.0
     command(mut s, CMD_FIT)
     assert s.pan_x == 0.5 && s.pan_y == 0.5
+}
+
+test "a pinch keeps what is under the pointer in place" {
+    let s = State.new()
+    s.main_w = 1000
+    s.main_h = 500
+    s.stage_x = 0.0
+    s.stage_y = 0.0
+    s.stage_w = 1000.0
+    s.stage_h = 500.0
+    // A point of the picture, and where it is on screen: pan + (point - pan) * zoom.
+    gesture(mut s, EV_AIM, 200.0, 400.0)
+    gesture(mut s, EV_PINCH, 1.0, 0.0)
+    assert s.zoom == 2.0 && std.f32.abs(s.pan_x - 0.2) < 0.001 && std.f32.abs(s.pan_y - 0.8) < 0.001
+    gesture(mut s, EV_AIM, 500.0, 250.0)
+    let under = s.pan_x + (0.5 - s.pan_x) / s.zoom
+    gesture(mut s, EV_PINCH, 0.5, 0.0)
+    assert s.zoom == 3.0 && std.f32.abs(s.pan_x + (under - s.pan_x) * s.zoom - 0.5) < 0.001
+    // Keys zoom around the middle, and out again to the whole picture.
+    under = s.pan_y + (0.5 - s.pan_y) / s.zoom
+    command(mut s, CMD_ZOOM_IN)
+    assert std.f32.abs(s.pan_y + (under - s.pan_y) * s.zoom - 0.5) < 0.001
+    gesture(mut s, EV_SMART_ZOOM, 0.0, 0.0)
+    assert s.zoom == 1.0 && s.pan_x == 0.5
+    // Beside the picture counts as its edge.
+    gesture(mut s, EV_AIM, -50.0, 250.0)
+    gesture(mut s, EV_SMART_ZOOM, 0.0, 0.0)
+    assert s.zoom == 2.5 && s.pan_x == 0.0
+}
+
+test "a panorama can be seen at its actual size" {
+    let s = State.new()
+    s.main_w = 2560
+    s.main_h = 128
+    s.source_w = 40000
+    s.source_h = 2000
+    command(mut s, CMD_ACTUAL)
+    assert s.zoom > 18.0 && s.zoom < 19.0
 }
 
 test "moving on resets zoom, rotation and page" {

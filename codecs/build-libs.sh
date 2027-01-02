@@ -2,12 +2,21 @@
 # Downloads and builds the decoders that macOS lacks, as static libraries in
 # ~/Library/Caches: FFmpeg (LGPL 2.1, decoding only, no network) and dav1d (BSD).
 # They stay out of the package, as Blood reads every file in it.
-# Run once; codecs/build.sh calls it when the libraries are missing.
+# Run once per processor type; codecs/build.sh calls it when the libraries are missing.
+# usage: build-libs.sh arm64|x86_64 OUT
 set -eu
 SELF=$(shasum -a 256 "$0" | cut -c1-64)
-OUT="${CODECS:-$HOME/Library/Caches/blood-media-viewer/codecs}"
+ARCH="$1"
+OUT="$2"
 mkdir -p "$OUT/src"
 cd "$OUT"
+# The Intel assembly needs nasm (brew install nasm). Without it the decoders
+# work, but much slower.
+ASM=true
+if [ "$ARCH" = x86_64 ] && ! command -v nasm >/dev/null; then
+    ASM=false
+    echo "nasm is missing: the Intel decoders will be slow" >&2
+fi
 JOBS="${JOBS:-$(($(sysctl -n hw.ncpu) / 2))}"
 export MACOSX_DEPLOYMENT_TARGET=15.0
 
@@ -27,8 +36,20 @@ fetch "https://downloads.videolan.org/pub/videolan/dav1d/1.6.0/$DAV1D.tar.xz" bf
 if [ ! -f lib/libdav1d.a ]; then
     python3 -m venv tools
     tools/bin/pip install --quiet meson ninja
-    PATH="$OUT/tools/bin:$PATH" meson setup "src/$DAV1D/build" "src/$DAV1D" --prefix="$OUT" --libdir=lib \
-        --buildtype=release --default-library=static -Denable_tools=false -Denable_tests=false
+    cat > cross.ini <<CROSS
+[binaries]
+c = ['clang', '-arch', '$ARCH']
+ar = 'ar'
+strip = 'strip'
+nasm = 'nasm'
+[host_machine]
+system = 'darwin'
+cpu_family = '$([ "$ARCH" = arm64 ] && echo aarch64 || echo x86_64)'
+cpu = '$ARCH'
+endian = 'little'
+CROSS
+    PATH="$OUT/tools/bin:$PATH" meson setup "src/$DAV1D/build" "src/$DAV1D" --prefix="$OUT" --libdir=lib --cross-file cross.ini \
+        --buildtype=release --default-library=static -Denable_tools=false -Denable_tests=false -Denable_asm=$ASM
     PATH="$OUT/tools/bin:$PATH" ninja -j "$JOBS" -C "src/$DAV1D/build" install
 fi
 
@@ -59,6 +80,7 @@ cd "src/$FFMPEG"
 # Playlists and manifests are left out: a file must not make the app open others.
 # shellcheck disable=SC2046,SC2086
 PKG_CONFIG_PATH="$OUT/lib/pkgconfig" PKG_CONFIG_LIBDIR="$OUT/lib/pkgconfig" ./configure --prefix="$OUT" \
+    --enable-cross-compile --target-os=darwin --arch="$ARCH" --cc="clang -arch $ARCH" $([ $ASM = true ] || echo --disable-x86asm) \
     --enable-static --disable-shared --enable-pic --disable-programs --disable-doc --disable-debug \
     --disable-autodetect --disable-everything --disable-network --disable-avdevice --disable-avfilter \
     --enable-protocol=file --enable-videotoolbox --enable-zlib --enable-libdav1d \

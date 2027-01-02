@@ -368,12 +368,16 @@ typedef struct {
 static NSMutableArray<NSData *> *g_done;
 static NSLock *g_done_lock;
 static NSOperationQueue *g_queue;
+// Requests whose decode has not begun, by key. Used on the UI thread and, under
+// the lock, by the decodes.
+static NSMutableDictionary<NSNumber *, NSOperation *> *g_waiting;
 
 static void vp_start_queue(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         g_done = [NSMutableArray array];
         g_done_lock = [NSLock new];
+        g_waiting = [NSMutableDictionary dictionary];
         g_queue = [NSOperationQueue new];
         g_queue.maxConcurrentOperationCount = 2;
     });
@@ -387,6 +391,11 @@ void vp_photo_request(const uint8_t *path, size_t path_len, uint64_t key,
         NSURL *url = vp_url(path, path_len);
         NSBlockOperation *op = [NSBlockOperation blockOperationWithBlock:^{
             @autoreleasepool {
+                [g_done_lock lock];
+                BOOL wanted = g_waiting[@(key)] != nil;
+                [g_waiting removeObjectForKey:@(key)];
+                [g_done_lock unlock];
+                if (!wanted) return;
                 VpResult r = { .key = key };
                 CGSize natural = CGSizeZero;
                 CVPixelBufferRef buffer = NULL;
@@ -412,8 +421,30 @@ void vp_photo_request(const uint8_t *path, size_t path_len, uint64_t key,
         // The large preview jumps ahead of filmstrip thumbnails.
         op.queuePriority = mode == VpSquare ? NSOperationQueuePriorityNormal : NSOperationQueuePriorityHigh;
         op.qualityOfService = NSQualityOfServiceUserInitiated;
+        [g_done_lock lock];
+        g_waiting[@(key)] = op;
+        [g_done_lock unlock];
         [g_queue addOperation:op];
     }
+}
+
+uint32_t vp_photo_cancel(uint64_t key) {
+    vp_start_queue();
+    [g_done_lock lock];
+    NSOperation *op = g_waiting[@(key)];
+    [g_waiting removeObjectForKey:@(key)];
+    [g_done_lock unlock];
+    [op cancel];
+    return op != nil;
+}
+
+void vp_photo_cancel_all(void) {
+    vp_start_queue();
+    [g_done_lock lock];
+    NSArray<NSOperation *> *waiting = g_waiting.allValues;
+    [g_waiting removeAllObjects];
+    [g_done_lock unlock];
+    for (NSOperation *op in waiting) [op cancel];
 }
 
 int32_t vp_photo_take(uint64_t *key, uint32_t *w, uint32_t *h, uint32_t *source_w,

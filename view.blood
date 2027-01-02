@@ -17,6 +17,16 @@ fn stage_rect(mut r: ui.app.Runner<ui.app.Main, Msg>) -> Option<ui.Rect> {
     .None
 }
 
+/// Follows the system's Reduce Motion setting: pictures change without sliding.
+fn set_calm(mut r: ui.app.Runner<ui.app.Main, Msg>, calm: bool) {
+    let .Some(ix) = r.find_slot(ui.app.MAIN) else { return }
+    let slot = r.take_slot(ix)
+    if move slot is .Some(win) {
+        win.session.set_motion(if calm { .Reduced } else { .Full })
+        r.restore_slot(ix, move win)
+    }
+}
+
 /// A square toolbar button: SF Symbol, hover fill, tooltip-like accessible name.
 fn tool(mut v: ui.View<Msg>, key: str, symbol: str, label: str, active: bool, move msg: Msg) {
     let t = ui.Theme.dark()
@@ -141,7 +151,8 @@ fn slide_half(s: State, new: bool, stage_w: f32, stage_h: f32, mut v: ui.View<Ms
 /// Heights of the bars around the stage, and the width of each edge arrow.
 const TOOLBAR_H: f32 = 52.0
 pub const PLAYER_H: f32 = 52.0
-pub const STRIP_H: f32 = 86.0
+/// The thumbnails; native.m knows this height too.
+pub const STRIP_H: f32 = 92.0
 const EDGE_W: f32 = 36.0
 
 /// How one picture makes way for the next, and the gap between the two.
@@ -149,9 +160,9 @@ const SLIDE: motion.Token = motion.Token { enter: motion.Spring { duration: 0.32
 const SLIDE_GAP: f32 = 24.0
 
 fn stage(s: State, panel_w: f32, mut v: ui.View<Msg>) {
-    let arrows = s.names.len() > 1 && !zoomed(s) && !s.immersive
+    let arrows = has_arrows(s) && !zoomed(s)
     // Read the window size here, not after layout, so a resize refits each frame.
-    let stage_w = v.width() - panel_w - if arrows { EDGE_W * 2.0 } else { 0.0 }
+    let stage_w = v.width() - panel_w - if has_arrows(s) { EDGE_W * 2.0 } else { 0.0 }
     let bars = if s.immersive { 0.0 } else {
         TOOLBAR_H + if s.is_video { PLAYER_H } else { 0.0 } + if s.autohide || s.names.len() == 0 { 0.0 } else { STRIP_H }
     }
@@ -200,9 +211,10 @@ fn help_card(mut v: ui.View<Msg>) {
         v.text("h2", "Trackpad and mouse", head)
         shortcut_line(mut v, "j", "Swipe left / right", "Previous / next")
         shortcut_line(mut v, "k", "Pinch, Cmd + scroll", "Zoom")
-        shortcut_line(mut v, "l", "Two fingers, or drag", "Pan when zoomed")
+        shortcut_line(mut v, "strip", "Scroll on thumbnails", "Find a file")
+        shortcut_line(mut v, "l", "Two fingers, or drag", "Pan when zoomed, turn PDF pages")
         shortcut_line(mut v, "m", "Double click picture or bar", "Picture only, fill screen")
-        shortcut_line(mut v, "n", "Wheel, right click", "Step, menu")
+        shortcut_line(mut v, "n", "Wheel, right click", "Step or turn page, menu")
     }
 }
 
@@ -278,33 +290,68 @@ fn video_bar(s: State, width: f32, mut v: ui.View<Msg>) {
     }
 }
 
-/// Thumbnails from edge to edge, directly on what is behind them.
+/// Thumbnails from edge to edge, directly on what is behind them, and a bar to
+/// scroll far with when there are more than fit.
 fn filmstrip(s: State, mut v: ui.View<Msg>) {
-    let t = ui.Theme.dark()
-    let pad = v.style(ui.Style { pad: ui.Insets.xy(6.0, 6.0) })
-    let chosen = v.style(ui.Style { bg: .Some(t.text), pad: ui.Insets.all(3.0), radius: 8.0, animate: true })
-    let plain = v.style(ui.Style { pad: ui.Insets.all(3.0), radius: 8.0, opacity: 0.85, hover_opacity: .Some(1.0), animate: true })
-    let visible = strip_count(v.width())
-    let count = std.num.min(visible, s.names.len())
-    // A full strip shares the width out exactly; a short one keeps square cells.
-    let cell = if count == visible {
-        (v.width() - 12.0 - 4.0 * (visible - 1).to_f32()) / visible.to_f32()
-    } else {
-        70.0
+    let scrolls = strip_scrolls(s)
+    let clip = v.style(ui.Style { clip_children: true })
+    let width = v.width()
+    v.col("strip", ui.Box { h: .Fixed { pt: STRIP_H }, style: clip }) { mut v =>
+        let at = v.spring("at", s.strip_at, if s.strip_smooth { motion.SETTLE } else { motion.INSTANT })
+        v.spacer("top", .Fill, .Fixed { pt: if scrolls { 5.0 } else { 10.0 } })
+        v.row("cells", ui.Box { h: .Fixed { pt: 72.0 } }) { mut v => strip_cells(s, at, width, mut v) }
+        if scrolls { strip_bar(s, at, width - BAR_PAD * 2.0, mut v) }
     }
-    v.row("strip", ui.Box { h: .Fixed { pt: STRIP_H }, gap: 4.0, align: .Center, justify: .Center, style: pad }) { mut v =>
-        let first = strip_start(s.selected, s.names.len(), visible)
-        for i in first..first + count {
-            let st = if i == s.selected { chosen } else { plain }
-            v.col("t$i", ui.Box { w: .Fixed { pt: cell }, h: .Fixed { pt: 72.0 }, align: .Center, justify: .Center, style: st }) { mut v =>
-                v.on_click(.Pick { at: i })
-                v.describe_label(s.names[i])
-                if s.thumbs.lookup(i) is .Some(t) {
-                    v.image("img", ui.Size { w: std.num.min(cell - 4.0, 68.0), h: 66.0 }, t.id())
-                } else {
-                    v.system_symbol("wait", "photo", 24.0, 18.0, 0u8, .StyleInk)
+}
+
+fn strip_cells(s: State, at: f32, width: f32, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    let chosen = v.style(ui.Style { bg: .Some(t.text), pad: ui.Insets.all(3.0), radius: 8.0 })
+    let plain = v.style(ui.Style { pad: ui.Insets.all(3.0), radius: 8.0, opacity: 0.85, hover_opacity: .Some(1.0) })
+    let pitch = strip_pitch(s, width)
+    let cell = pitch - STRIP_GAP
+    // A short strip lies in the middle.
+    let start = if s.names.len() < s.strip { (width - s.names.len().to_f32() * pitch + STRIP_GAP) / 2.0 } else { STRIP_PAD }
+    let first = std.num.max(at - start / pitch, 0.0).to_u64()
+    let x = start + (first.to_f32() - at) * pitch
+    if x > 0.0 { v.spacer("lead", .Fixed { pt: x }, .Fill) }
+    let i = first
+    while i < s.names.len() && x < width {
+        // The one cut off at the left shows its right part.
+        let seen = if x < 0.0 { pitch + x } else { pitch }
+        v.row_ix(i, ui.Box { w: .Fixed { pt: seen }, h: .Fill, justify: .End }) { mut v =>
+            v.row("slot", ui.Box { w: .Fixed { pt: pitch }, h: .Fill }) { mut v =>
+                v.col("cell", ui.Box { w: .Fixed { pt: cell }, h: .Fill, align: .Center, justify: .Center, style: if i == s.selected { chosen } else { plain } }) { mut v =>
+                    v.on_click(.Pick { at: i })
+                    v.describe_label(s.names[i])
+                    if s.thumbs.lookup(i) is .Some(t) {
+                        v.image("img", ui.Size { w: std.num.min(cell - 4.0, 68.0), h: 66.0 }, t.id())
+                    } else {
+                        v.system_symbol("wait", "photo", 24.0, 18.0, 0u8, .StyleInk)
+                    }
                 }
             }
+        }
+        x += pitch
+        i += 1
+    }
+}
+
+fn strip_bar(s: State, at: f32, track: f32, mut v: ui.View<Msg>) {
+    let (left, w) = strip_knob(s, at, track)
+    let clear = v.style(ui.Style { bg: .Some(ui.Color.clear()), pad: ui.Insets.zero() })
+    let knob = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0xffffffu32, 0.38)), radius: 2.5 })
+    v.stack("bar", ui.Box { h: .Fixed { pt: 15.0 }, pad: ui.Insets.xy(BAR_PAD, 0.0) }) { mut v =>
+        v.button_box("grab", "", .Fill, .Fill, clear, .Tick)
+        v.describe_label("Scroll thumbnails")
+        v.on_drag(|ev: ui.DragEvent| -> Option<Msg> {
+            if ev.kind is .Cancel { return .None }
+            .Some(Msg.StripBar { x: ev.x - ev.rect.x, track: ev.rect.w, start: ev.kind is .Start })
+        })
+        v.row("visual", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v =>
+            v.decorative()
+            v.spacer("left", .Fixed { pt: left }, .Fill)
+            v.col("knob", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 5.0 }, style: knob }) { mut _v => () }
         }
     }
 }

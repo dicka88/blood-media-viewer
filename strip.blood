@@ -1,0 +1,169 @@
+namespace viewer
+
+// The thumbnail strip scrolls by itself. Its position, `strip_at`, is counted in
+// thumbnails from the start of the folder, so it stays put when the window is
+// resized. It follows the selection only when that is moved by other means.
+
+/// Thumbnail and gap of a strip that is not full.
+const SHORT_PITCH: f32 = 74.0
+const STRIP_GAP: f32 = 4.0
+/// Space left of the first thumbnail and right of the last one.
+const STRIP_PAD: f32 = 6.0
+/// Space at either end of the scroll bar, and the least width of its knob.
+pub const BAR_PAD: f32 = 12.0
+const KNOB_MIN: f32 = 40.0
+
+pub fn strip_scrolls(s: State) -> bool { s.names.len() > s.strip }
+
+/// From one thumbnail to the next. A full strip shares the width out exactly.
+pub fn strip_pitch(s: State, width: f32) -> f32 {
+    if s.names.len() < s.strip { return SHORT_PITCH }
+    (width - STRIP_PAD * 2.0 + STRIP_GAP) / s.strip.to_f32()
+}
+
+fn strip_most(s: State) -> f32 { if strip_scrolls(s) { (s.names.len() - s.strip).to_f32() } else { 0.0 } }
+
+pub fn keep_strip(mut s: State) { s.strip_at = std.num.clamp(s.strip_at, 0.0, strip_most(s)) }
+
+pub fn selected_in_strip(s: State) -> bool {
+    let at = s.selected.to_f32()
+    at + 1.0 > s.strip_at && at < s.strip_at + s.strip.to_f32()
+}
+
+/// Puts the selected file near the middle.
+pub fn center_strip(mut s: State) {
+    s.strip_at = strip_start(s.selected, s.names.len(), s.strip).to_f32()
+    s.strip_smooth = true
+}
+
+/// Scrolls just far enough to show the selected file and the one beside it.
+pub fn reveal_strip(mut s: State) {
+    let at = s.selected.to_f32()
+    let room = s.strip.to_f32()
+    if at - 1.0 < s.strip_at { s.strip_at = at - 1.0 }
+    if at + 2.0 > s.strip_at + room { s.strip_at = at + 2.0 - room }
+    keep_strip(mut s)
+    s.strip_smooth = true
+}
+
+/// Selects a thumbnail that was clicked. It stays under the pointer.
+pub fn pick(mut s: State, at: u64) {
+    let held = s.strip_at
+    select(mut s, at)
+    s.strip_at = held
+    reveal_strip(mut s)
+}
+
+/// Whoever scrolled away from the slideshow is looking for something.
+pub fn step_slideshow(mut s: State) {
+    let held = s.strip_at
+    let follow = selected_in_strip(s)
+    step(mut s, true)
+    if !follow { s.strip_at = held }
+}
+
+/// Scrolls by `points`, as the fingers or the wheel ask.
+pub fn scroll_strip(mut s: State, points: f32) {
+    s.strip_at -= points / strip_pitch(s, s.win_w)
+    keep_strip(mut s)
+    s.strip_smooth = false
+}
+
+/// The knob of a scroll bar `track` points long: its left edge and width.
+pub fn strip_knob(s: State, at: f32, track: f32) -> (f32, f32) {
+    let most = strip_most(s)
+    if most <= 0.0 { return (0.0, track) }
+    let w = std.num.min(std.num.max(track * s.strip.to_f32() / s.names.len().to_f32(), KNOB_MIN), track)
+    ((track - w) * std.num.clamp(at / most, 0.0, 1.0), w)
+}
+
+/// The pointer is at `x` on the bar. Pressed beside the knob, the knob jumps there.
+pub fn drag_strip(mut s: State, x: f32, track: f32, start: bool) {
+    let (left, w) = strip_knob(s, s.strip_at, track)
+    if start { s.strip_grab = if x >= left && x <= left + w { x - left } else { w / 2.0 } }
+    if track <= w { return }
+    s.strip_at = (x - s.strip_grab) / (track - w) * strip_most(s)
+    keep_strip(mut s)
+    s.strip_smooth = false
+}
+
+/// Files in sight, from the first to the one after the last, and `more` on either side.
+pub fn strip_range(s: State, more: u64) -> (u64, u64) {
+    let first = s.strip_at.to_u64()
+    let end = first + s.strip + 1 + more
+    (if first > more { first - more } else { 0 }, std.num.min(end, s.names.len()))
+}
+
+/// Thumbnails decoded ahead on either side, as far as the cache has room.
+pub fn strip_ahead(s: State) -> u64 {
+    if s.strip + 4 >= THUMB_CACHE { return 1 }
+    std.num.min((THUMB_CACHE - s.strip - 2) / 2, 6)
+}
+
+priv fn long_folder(count: u64) -> State {
+    let s = State.new()
+    for i in 0..count { s.names.push("$i.jpg") }
+    s.strip = 10
+    s.win_w = 808.0
+    s
+}
+
+test "the strip scrolls without changing the selection" {
+    let s = long_folder(100)
+    assert strip_pitch(s, 808.0) == 80.0
+    gesture(mut s, EV_STRIP, -160.0, 0.0)
+    assert s.strip_at == 2.0 && s.selected == 0 && !s.strip_smooth
+    gesture(mut s, EV_STRIP, 100000.0, 0.0)
+    assert s.strip_at == 0.0
+    gesture(mut s, EV_STRIP, -100000.0, 0.0)
+    assert s.strip_at == 90.0 && s.selected == 0 && !selected_in_strip(s)
+}
+
+test "a picked thumbnail stays where it is, a step brings the strip back" {
+    let s = long_folder(100)
+    s.strip_at = 40.0
+    pick(mut s, 47)
+    assert s.selected == 47 && s.strip_at == 40.0
+    pick(mut s, 49)
+    assert s.selected == 49 && s.strip_at == 41.0
+    s.strip_at = 0.0
+    step(mut s, true)
+    assert s.selected == 50 && s.strip_at == 45.0
+}
+
+test "the slideshow leaves a strip alone that was scrolled away" {
+    let s = long_folder(100)
+    s.strip_at = 60.0
+    step_slideshow(mut s)
+    assert s.selected == 1 && s.strip_at == 60.0
+    s.strip_at = 0.0
+    s.selected = 8
+    step_slideshow(mut s)
+    assert s.selected == 9 && s.strip_at == 4.0
+}
+
+test "the scroll bar jumps to where it is pressed and follows a drag" {
+    let s = long_folder(100)
+    assert strip_knob(s, 0.0, 500.0) == (0.0, 50.0)
+    assert strip_knob(s, 90.0, 500.0) == (450.0, 50.0)
+    drag_strip(mut s, 250.0, 500.0, true)
+    assert s.strip_at == 45.0 && s.selected == 0
+    // Held by its left part, the knob does not jump.
+    drag_strip(mut s, 235.0, 500.0, true)
+    assert s.strip_at == 45.0
+    drag_strip(mut s, 900.0, 500.0, false)
+    assert s.strip_at == 90.0
+    let few = long_folder(4)
+    assert !strip_scrolls(few) && strip_knob(few, 0.0, 500.0) == (0.0, 500.0)
+}
+
+test "thumbnails are wanted for what is in sight and a little more" {
+    let s = long_folder(100)
+    assert strip_range(s, 0) == (0, 11)
+    s.strip_at = 50.5
+    assert strip_range(s, 3) == (47, 64)
+    s.strip_at = 90.0
+    assert strip_range(s, 3) == (87, 100)
+    s.strip = STRIP_MAX
+    assert strip_ahead(s) == 1
+}
